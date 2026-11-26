@@ -1193,8 +1193,8 @@ class LTX2SamplingMixin:
         if not should_sample_images(args, steps, epoch):
             return
 
-        logger.info("")
-        logger.info(f"generating sample images at step / サンプル画像生成 ステップ: {steps}")
+        # printed, not logged: the GUI's Live Training Monitor counts "Sample rounds" from this line (see training/trainer_base.py)
+        accelerator.print(f"\ngenerating sample images at step / サンプル画像生成 ステップ: {steps}")
         if sample_parameters is None:
             if getattr(args, "use_precached_sample_prompts", False) or getattr(args, "precache_sample_prompts", False):
                 logger.error("No precached sample prompt embeddings found. Check --sample_prompts_cache.")

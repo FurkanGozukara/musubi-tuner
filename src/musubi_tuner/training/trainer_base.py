@@ -1005,8 +1005,9 @@ class NetworkTrainer:
         if not should_sample_images(args, steps, epoch):
             return
 
-        logger.info("")
-        logger.info(f"generating sample images at step / サンプル画像生成 ステップ: {steps}")
+        # printed like "saving checkpoint" (not logger.info): the trainer process may run with INFO logging suppressed, and the
+        # GUI's Live Training Monitor counts its "Sample rounds" from this line (Krea 2, V39.4: the footer stayed at 0)
+        accelerator.print(f"\ngenerating sample images at step / サンプル画像生成 ステップ: {steps}")
         if sample_parameters is None:
             logger.error(f"No prompt file / プロンプトファイルがありません: {args.sample_prompts}")
             return
