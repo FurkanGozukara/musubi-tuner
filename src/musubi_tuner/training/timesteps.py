@@ -104,6 +104,20 @@ def truncated_logit_normal_indices(args, batch_size: int, num_timesteps: int) ->
     )
 
 
+def sigma_mode_indices(u: torch.Tensor, t_min, t_max, schedule_timesteps: torch.Tensor) -> torch.Tensor:
+    """``--timestep_sampling sigma``: indices into the scheduler's training table for timesteps in ``[t_min, t_max)``.
+
+    ``u`` in [0, 1) is the noise level (SD3 convention: a larger ``u``, or a positive ``--logit_mean``, means more noise).
+    The training scheduler is built reversed (``linspace(1, 0)``): index ``i`` holds timestep ``1000 - i``. Using the
+    min / max timestep as indices selected the mirrored range (875..1000 trained 1..125) and flipped ``--logit_mean``
+    (kohya-ss/musubi-tuner #1167 / #1168)."""
+    num = int(schedule_timesteps.shape[0])
+    t = u * (t_max - t_min) + t_min
+    if num > 1 and float(schedule_timesteps[0]) > float(schedule_timesteps[-1]):
+        return (num - t).long().clamp(0, num - 1)
+    return t.long().clamp(0, num - 1)
+
+
 def get_sigmas(noise_scheduler, timesteps, device, n_dim=4, dtype=torch.float32):
     sigmas = noise_scheduler.sigmas.to(device=device, dtype=dtype)
     schedule_timesteps = noise_scheduler.timesteps.to(device)

@@ -1,4 +1,5 @@
 import ast
+from musubi_tuner.training.timesteps import sigma_mode_indices
 from musubi_tuner.utils.arg_utils import parse_literal_args, parse_text_args
 import asyncio
 from datetime import timedelta
@@ -747,7 +748,7 @@ class FineTuningTrainer:
             # indices = (u * noise_scheduler.config.num_train_timesteps).long()
             t_min = args.min_timestep if args.min_timestep is not None else 0
             t_max = args.max_timestep if args.max_timestep is not None else 1000
-            indices = (u * (t_max - t_min) + t_min).long()
+            indices = sigma_mode_indices(u, t_min, t_max, noise_scheduler.timesteps)
 
             timesteps = noise_scheduler.timesteps[indices].to(device=device)  # 1 to 1000
 

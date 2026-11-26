@@ -204,6 +204,9 @@ def _move_non_linear_params(module: torch.nn.Module, device: torch.device, skip_
 
 
 class BasicAVTransformerBlock(torch.nn.Module):
+    # partial gradient checkpointing (LTXModel.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
+
     def __init__(
         self,
         idx: int,
@@ -539,7 +542,7 @@ class BasicAVTransformerBlock(torch.nn.Module):
         audio: TransformerArgs | None,
         perturbations: BatchedPerturbationConfig | None = None,
     ) -> tuple[TransformerArgs | None, TransformerArgs | None]:
-        if self.training and self.gradient_checkpointing:
+        if self.training and self.gradient_checkpointing and not self.checkpoint_skipped:
             # Define load and offload functions for this block (proxies to class methods)
             load_weights = self._load_weights
             offload_weights = self._offload_weights

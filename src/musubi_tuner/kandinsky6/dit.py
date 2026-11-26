@@ -26,6 +26,7 @@ from .tensors import (
 from .attention import SelfAttentionEngine, _sdpa
 from .rope import RoPE1D, RoPE3D
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
+from musubi_tuner.training import partial_checkpointing
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +633,7 @@ class DiffusionTransformer3D(nn.Module):
             raise ValueError("reference_slots requires visual_token_type_num_embeddings >= 3 (generated, first frame, reference)")
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0
         self._activation_offload_streams = {}
         self.blocks_to_swap = 0
         self.offloader = None
@@ -801,14 +803,45 @@ class DiffusionTransformer3D(nn.Module):
         tm: Tensor,
         text_rope: Tensor,
         attn_mask: Tensor | None = None,
+        blocks_after: int | None = None,
     ) -> Tensor:
+        """``blocks_after``: checkpointed blocks the forward runs after this list (default: the visual blocks)."""
         blocks = self.text_blocks if prefix is None else getattr(self, f"{prefix}_text_transformer_blocks")
-        for blk in blocks:
-            if self.gradient_checkpointing and self.training:
+        if blocks_after is None:
+            blocks_after = len(self.visual_transformer_blocks)
+        for index, blk in enumerate(blocks):
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and self._block_is_checkpointed(blocks_after + len(blocks) - 1 - index)
+            ):
                 te = self._checkpoint_block(blk, te, tm, text_rope, attn_mask, activation_arg_count=1)
             else:
                 te = blk(te, tm, text_rope, attn_mask)
         return te
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes in one training forward, in forward order: the text blocks
+        (T2VA: the video branch's, then the audio branch's) and the visual blocks (Lite 2 + 2 + 32, Pro 4 + 4 + 60)."""
+        if self.is_multimodal:
+            text = len(self.video_text_transformer_blocks) + len(self.audio_text_transformer_blocks)
+        else:
+            text = len(self.text_blocks)
+        return text + len(self.visual_transformer_blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks the forward runs
+        keep their activations instead of recomputing them in the backward pass; 0 checkpoints every block. Up to the
+        visual block count only visual blocks are skipped, beyond it the text blocks that ran last too."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(
+            skip, self.checkpointed_block_count, "Kandinsky 6"
+        )
+
+    def _block_is_checkpointed(self, blocks_after: int) -> bool:
+        """Whether a block followed by ``blocks_after`` checkpointed blocks of this forward recomputes in the backward
+        pass: ``partial_checkpointing.block_is_checkpointed`` counted from the end of the forward."""
+        return blocks_after >= self.gradient_checkpointing_skip_blocks
 
     def _checkpoint_block(self, forward_fn, *args, recompute_wait=None, activation_arg_count=1):
         checkpoint_kwargs = {"use_reentrant": False}
@@ -861,10 +894,11 @@ class DiffusionTransformer3D(nn.Module):
         time: Tensor,
         text_rope: Tensor,
         attn_mask: Tensor | None = None,
+        blocks_after: int | None = None,
     ) -> tuple[Tensor, Tensor]:
         te, pe = self._project_text_tokens(prefix, text_embed, pooled)
         tm = self._time_embed(prefix, time, pe)
-        te = self._run_text_blocks(prefix, te, tm, text_rope, attn_mask)
+        te = self._run_text_blocks(prefix, te, tm, text_rope, attn_mask, blocks_after=blocks_after)
         return te, tm
 
     def _encode_t2v(
@@ -999,7 +1033,9 @@ class DiffusionTransformer3D(nn.Module):
         return vis_embed, aud_embed
 
     def _run_visual_block(self, block, *args, block_index: int):
-        if not (self.gradient_checkpointing and self.training):
+        if not (self.gradient_checkpointing and self.training) or not self._block_is_checkpointed(
+            len(self.visual_transformer_blocks) - 1 - block_index
+        ):
             return block(*args)
         recompute_wait = None
         if self.blocks_to_swap and getattr(self.offloader, "recompute_requires_wait", False):
@@ -1179,7 +1215,16 @@ class DiffusionTransformer3D(nn.Module):
             rope_v = rope_a = text_rope
         t_v, t_a = (time[0], time[1]) if isinstance(time, list) else (time, time)
 
-        video_te, video_tm = self._encode_text("video", te_v, pe_v, t_v, rope_v, attn_mask)
+        # forward order of the checkpointed blocks: video text, audio text, visual
+        video_te, video_tm = self._encode_text(
+            "video",
+            te_v,
+            pe_v,
+            t_v,
+            rope_v,
+            attn_mask,
+            blocks_after=len(self.audio_text_transformer_blocks) + len(self.visual_transformer_blocks),
+        )
         audio_te, audio_tm = self._encode_text("audio", te_a, pe_a, t_a, rope_a, attn_mask)
 
         vis_embed, vis_shape, vis_rope = self._embed_visual(

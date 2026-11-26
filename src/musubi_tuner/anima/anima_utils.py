@@ -26,6 +26,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
@@ -92,6 +93,29 @@ QWEN3_06B_CONFIG = {
 
 
 # ---------------------------------------------------------------------------------------------------------------- DiT
+def checkpoint_num_blocks(dit_path: str) -> int:
+    """The DiT block count of an Anima checkpoint, from its header. The base has 28 blocks; grown checkpoints have more
+    (Gazingstars123/Anima-2.9B preview: 40), like kohya-ss sd-scripts #2486 / #2502 and ComfyUI's ``count_blocks``."""
+    with safe_open(dit_path, framework="pt") as handle:
+        keys = list(handle.keys())
+    indices = set()
+    for key in keys:
+        for prefix in ("model.diffusion_model.", "net."):
+            if key.startswith(prefix):
+                key = key[len(prefix) :]
+                break
+        if key.startswith("blocks."):
+            head = key.split(".", 2)[1]
+            if head.isdigit():
+                indices.add(int(head))
+    if not indices:
+        raise ValueError(f"{dit_path} has no Anima DiT blocks")
+    count = max(indices) + 1
+    if indices != set(range(count)):
+        raise ValueError(f"{dit_path}: Anima DiT block indices are not contiguous ({len(indices)} of 0..{count - 1})")
+    return count
+
+
 def check_dit_checkpoint(dit_path: str, allow_int8: bool = False) -> bool:
     """Refuse files that are not an Anima DiT; name the recommended file for the inference fine-tunes. True for a
     comfy_quant INT8 ConvRot file, which only LoRA training takes (``allow_int8``: its INT8 layers are used as they are)."""
@@ -210,7 +234,14 @@ def load_dit(
         raise ValueError("Anima: ConvRot INT8 and FP8 are two quantizations of the same weights; choose one (FP8 Base / Scaled off)")
     device = torch.device(device)
     loading_device = torch.device(loading_device)
-    params = params or anima_model.AnimaParams()
+    num_blocks = checkpoint_num_blocks(dit_path)
+    if params is None:
+        params = anima_model.AnimaParams(num_blocks=num_blocks)
+    elif params.num_blocks != num_blocks:
+        logger.info(f"Anima: {os.path.basename(dit_path)} has {num_blocks} DiT blocks (not {params.num_blocks})")
+        params = dataclasses.replace(params, num_blocks=num_blocks)
+    if num_blocks != anima_model.AnimaParams().num_blocks:
+        logger.info(f"Anima: {num_blocks} DiT blocks (the base has {anima_model.AnimaParams().num_blocks})")
 
     with init_empty_weights():
         model = anima_model.Anima(params, attn_mode, split_attn)

@@ -19,6 +19,7 @@ from torch import Tensor
 
 from musubi_tuner.modules.attention import AttentionParams, attention as common_attention
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 
 
@@ -372,6 +373,7 @@ class SingleStreamDiT(nn.Module):
         # musubi training hooks
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0  # partial gradient checkpointing: the last N blocks are not checkpointed
         self.blocks_to_swap = 0
         self.offloader = None
 
@@ -382,6 +384,20 @@ class SingleStreamDiT(nn.Module):
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: the 28 main blocks (the text fusion blocks are
+        not checkpointed)."""
+        return len(self.blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block."""
+        total = self.checkpointed_block_count
+        skip = self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(skip, total, "Krea 2")
+        if skip:
+            print(f"Krea 2: partial gradient checkpointing, {total - skip} of {total} blocks checkpointed (the last {skip} keep their activations)")
 
     # Block swap (CPU offloading of the main SingleStreamBlocks). Mirrors the other
     # musubi architectures: the trainer calls enable_block_swap + move_to_device_except_swap_blocks
@@ -470,11 +486,16 @@ class SingleStreamDiT(nn.Module):
 
         freqs = self.posemb(pos)
 
+        num_blocks = len(self.blocks)
+        skip = self.gradient_checkpointing_skip_blocks
         for index, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
 
-            if self.gradient_checkpointing and self.training:
+            checkpointed = partial_checkpointing.block_is_checkpointed(index, num_blocks, skip)
+            if not checkpointed and self.activation_cpu_offloading and combined.device != img.device:
+                combined = combined.to(img.device)  # the last checkpointed block returned its output on the CPU
+            if self.gradient_checkpointing and self.training and checkpointed:
                 forward_fn = block
                 if self.activation_cpu_offloading:
                     # create_cpu_offloading_wrapper only recurses into tensors/list/tuple/dict; attn_params (a

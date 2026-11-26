@@ -12,7 +12,8 @@ from musubi_tuner.modules.attention import AttentionParams
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
 from musubi_tuner.modules.attention import attention as unified_attention
 
-from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
+from musubi_tuner.training import partial_checkpointing
+from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper, to_device
 
 # import logging
 # logger = logging.getLogger(__name__)
@@ -497,6 +498,27 @@ class Flux2(nn.Module):
 
         print("FLUX2: Gradient checkpointing disabled.")
 
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: the double-stream blocks, then the single-stream
+        blocks (dev 8 + 48, Klein 9B 8 + 24, Klein 4B 5 + 20; the small time / guidance embedders are not counted and stay
+        checkpointed)."""
+        return len(self.double_blocks) + len(self.single_blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks the forward runs
+        keep their activations instead of recomputing them in the backward pass (single-stream blocks first, then
+        double-stream blocks from the last); 0 checkpoints every block."""
+        blocks = list(self.double_blocks) + list(self.single_blocks)
+        total = len(blocks)
+        skip = partial_checkpointing.validate_skip(skip, total, "FLUX.2")
+        self.gradient_checkpointing_skip_blocks = skip
+        if skip:
+            print(f"FLUX2: partial gradient checkpointing, {total - skip} of {total} blocks checkpointed (the last {skip} keep their activations)")
+        for index, block in enumerate(blocks):
+            block = getattr(block, "_orig_mod", block)  # a compiled block
+            block.checkpoint_skipped = not partial_checkpointing.block_is_checkpointed(index, total, skip)
+
     def _proportional_block_swap_split(self, num_blocks: int) -> tuple[int, int]:
         swap_ratio = self.num_single_blocks / self.num_double_blocks
         double_blocks_to_swap = int(round(num_blocks / (1.0 + swap_ratio / 2.0)))
@@ -743,6 +765,9 @@ class LastLayer(nn.Module):
 
 
 class SingleStreamBlock(nn.Module):
+    # partial gradient checkpointing (Flux2.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
+
     def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float = 4.0):
         super().__init__()
 
@@ -794,16 +819,22 @@ class SingleStreamBlock(nn.Module):
         return x + mod_gate * output
 
     def forward(self, x: Tensor, pe: Tensor, mod: tuple[Tensor, Tensor], attn_params: AttentionParams) -> Tensor:
-        if self.training and self.gradient_checkpointing:
+        if self.training and self.gradient_checkpointing and not self.checkpoint_skipped:
             forward_fn = self._forward
             if self.activation_cpu_offloading:
                 forward_fn = create_cpu_offloading_wrapper(forward_fn, self.linear1.weight.device)
             return checkpoint(forward_fn, x, pe, mod, attn_params, use_reentrant=False)
         else:
+            if self.checkpoint_skipped and self.activation_cpu_offloading:
+                # the last checkpointed block returned its output on the CPU
+                x, pe, mod = to_device((x, pe, mod), self.linear1.weight.device)
             return self._forward(x, pe, mod, attn_params)
 
 
 class DoubleStreamBlock(nn.Module):
+    # partial gradient checkpointing (Flux2.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
+
     def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float):
         super().__init__()
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
@@ -922,12 +953,17 @@ class DoubleStreamBlock(nn.Module):
         mod_txt: tuple[Tensor, Tensor],
         attn_params: AttentionParams,
     ) -> tuple[Tensor, Tensor]:
-        if self.training and self.gradient_checkpointing:
+        if self.training and self.gradient_checkpointing and not self.checkpoint_skipped:
             forward_fn = self._forward
             if self.activation_cpu_offloading:
                 forward_fn = create_cpu_offloading_wrapper(forward_fn, self.img_mlp[0].weight.device)
             return checkpoint(forward_fn, img, txt, pe, pe_ctx, mod_img, mod_txt, attn_params, use_reentrant=False)
         else:
+            if self.checkpoint_skipped and self.activation_cpu_offloading:
+                # the last checkpointed block returned its outputs on the CPU
+                img, txt, pe, pe_ctx, mod_img, mod_txt = to_device(
+                    (img, txt, pe, pe_ctx, mod_img, mod_txt), self.img_mlp[0].weight.device
+                )
             return self._forward(img, txt, pe, pe_ctx, mod_img, mod_txt, attn_params)
 
 

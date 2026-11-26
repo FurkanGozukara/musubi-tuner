@@ -80,7 +80,9 @@ from musubi_tuner.training.runtime_utils import (
     update_global_peak as _update_global_peak,
 )
 from musubi_tuner.training.network_ema import NetworkEMAModel
-from musubi_tuner.training.sampling_prompts import should_sample_images
+from musubi_tuner.training import partial_checkpointing
+from musubi_tuner.training.sampling_prompts import forced_sampling, scheduled_sample_parameters, should_sample_images
+from musubi_tuner.training import run_control as run_control_lib
 from musubi_tuner.training.step_control import (
     AccumulationSkipGuard,
     distributed_any,
@@ -589,6 +591,7 @@ def train(self, args):
             _enable_transformer_gradient_checkpointing(
                 transformer, args.gradient_checkpointing_cpu_offload, blocks_to_checkpoint=blocks_to_ckpt
             )
+        partial_checkpointing.apply(transformer, args)
         try:
             network.enable_gradient_checkpointing(
                 args.gradient_checkpointing_cpu_offload,
@@ -1335,6 +1338,29 @@ def train(self, args):
     if train_audio_sampler is None:
         del train_dataset_group
 
+    # observation and control of the training from outside (--run_control, training/run_control.py); no-op without it
+    run_controller = run_control_lib.create_run_controller(args, accelerator.is_main_process)
+    if run_controller.enabled:
+        run_controller.start(
+            run_control_lib.build_manifest(
+                args,
+                metadata,
+                training={
+                    "max_train_steps": args.max_train_steps,
+                    "num_train_epochs": num_train_epochs,
+                    "num_batches_per_epoch": len(train_dataloader),
+                    "gradient_accumulation_steps": args.gradient_accumulation_steps,
+                    "num_processes": accelerator.num_processes,
+                    "initial_global_step": initial_global_step,
+                },
+            ),
+            max_train_steps=args.max_train_steps,
+            num_train_epochs=num_train_epochs,
+            global_step=initial_global_step,
+        )
+        if accelerator.num_processes > 1:
+            run_controller.disable_commands("commands are not supported in multi-process training")
+
     # function for saving/removing
     save_dtype = train_utils.resolve_save_dtype(
         args.save_precision, getattr(args, "full_fp16", False), getattr(args, "full_bf16", False)
@@ -1415,6 +1441,8 @@ def train(self, args):
             metadata_to_save.update({k: str(v) for k, v in extra_metadata.items()})
 
         unwrapped_nw.save_weights(ckpt_file, save_dtype, metadata_to_save)
+        if not extra_metadata:  # the EMA / Self-Flow teacher copies pass extra metadata
+            run_controller.record_checkpoint(ckpt_file, step=steps)
 
         if bool(getattr(args, "ltx2_remote_stage", False)) and bool(getattr(args, "ltx2_remote_stage_trainable", False)):
             remote_checkpoint_dir = getattr(args, "ltx2_remote_stage_checkpoint_dir", None) or args.output_dir
@@ -2038,27 +2066,34 @@ def train(self, args):
 
     last_sampled_step = None
 
-    def sample_images_with_optional_ema(epoch_no, step_no):
+    def sample_images_with_optional_ema(epoch_no, step_no, forced_parameters=None):
+        """Samples when due; with ``forced_parameters`` (a run control `sample` command, inside `forced_sampling()`)
+        those prompts now. Returns the files written to the sample folder (when --run_control records them)."""
         nonlocal last_sampled_step
-        if not should_sample_images(args, step_no, epoch_no) or step_no == last_sampled_step:
-            return  # nothing due, or the step trigger already sampled this step when it ended an epoch
-        last_sampled_step = step_no
+        if forced_parameters is None:
+            if not should_sample_images(args, step_no, epoch_no) or step_no == last_sampled_step:
+                return []  # nothing due, or the step trigger already sampled this step when it ended an epoch
+            last_sampled_step = step_no
+        # reserved prompts (--s 0) are encoded but only sampled by a run control command
+        parameters = scheduled_sample_parameters(sample_parameters) if forced_parameters is None else forced_parameters
         ema_original_params = apply_ema_weights_for_eval()
         self_flow_original_params = apply_self_flow_weights_for_eval()
         # LoRA network / rank / module dropout only act in training mode: samples show the trained weights as saved
         network_was_training = network.training
         network.eval()
         try:
-            # the trainers' own sampling setup (Krea 2 Turbo sampling, Ideogram 4 unconditional DiT)
-            self.on_before_sample_images(
-                accelerator, args, epoch_no, step_no, vae, transformer, network, sample_parameters, dit_dtype
-            )
-            try:
-                self.sample_images(accelerator, args, epoch_no, step_no, vae, transformer, sample_parameters, dit_dtype)
-            finally:
-                self.on_after_sample_images(
-                    accelerator, args, epoch_no, step_no, vae, transformer, network, sample_parameters, dit_dtype
+            with run_controller.watch_samples(args, step=step_no) as saved:
+                # the trainers' own sampling setup (Krea 2 Turbo sampling, Ideogram 4 unconditional DiT)
+                self.on_before_sample_images(
+                    accelerator, args, epoch_no, step_no, vae, transformer, network, parameters, dit_dtype
                 )
+                try:
+                    self.sample_images(accelerator, args, epoch_no, step_no, vae, transformer, parameters, dit_dtype)
+                finally:
+                    self.on_after_sample_images(
+                        accelerator, args, epoch_no, step_no, vae, transformer, network, parameters, dit_dtype
+                    )
+            return saved
         finally:
             if network_was_training:
                 network.train()
@@ -2123,9 +2158,83 @@ def train(self, args):
     set_trainer_train_mode()  # Set training mode
     accumulation_skip_guard = AccumulationSkipGuard()
 
+    # run control commands (training/run_control.py), executed after an optimizer step in the eval mode of the optimizer
+    # with this loop's own sampling and saving; `global_step`, `epoch` and `step` are the values at that time
+    def command_sample(command: dict) -> dict:
+        try:  # everything is checked before the sampling starts: an error in the middle of it cannot be recovered
+            parameters = run_control_lib.build_forced_sample_parameters(
+                sample_parameters, command.get("prompts"), command.get("indices"), command.get("overrides")
+            )
+        except ValueError as e:
+            raise run_control_lib.CommandError(str(e))
+        with offload_optimizer_state_during_validation(
+            optimizer, accelerator, bool(getattr(args, "offload_optimizer_during_validation", False)), logger=logger
+        ), forced_sampling():
+            saved = sample_images_with_optional_ema(None, global_step, forced_parameters=parameters)
+        if not saved:
+            raise run_control_lib.CommandError("no sample was generated. see the log of the training")
+        return {"files": [os.path.abspath(path) for path in saved]}
+
+    def command_save(command: dict) -> dict:
+        ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step)
+        save_checkpoint_with_optional_ema(ckpt_name, accelerator.unwrap_model(network), global_step, epoch)
+        return {"path": os.path.abspath(os.path.join(args.output_dir, ckpt_name))}
+
+    def command_save_state(command: dict) -> dict:
+        state_dir = train_utils.save_state_stepwise(args, accelerator, global_step, epoch=epoch + 1, step_in_epoch=step + 1)
+        train_utils.update_resume_metadata(
+            state_dir, {"loss_avg": loss_recorder.moving_average, "loss_count": len(loss_recorder.loss_list)}
+        )
+        run_controller.record_state(state_dir, step=global_step)
+        return {"path": os.path.abspath(state_dir)}
+
+    def command_stop(command: dict) -> dict:
+        # the checkpoint and the state have the name of the step, so that they are not taken as the final ones
+        result = {}
+        if command.get("save", True):
+            result["checkpoint"] = command_save(command)["path"]
+        if command.get("save_state", True):
+            result["state"] = command_save_state(command)["path"]
+        run_controller.request_stop()
+        return result
+
+    pause_restore = []
+
+    def command_pause(command: dict) -> dict:
+        nonlocal pause_restore
+        if run_controller.paused:
+            raise run_control_lib.CommandError("the training is already paused")
+        try:
+            run_control_lib.verify_pause_supported(args, accelerator)
+        except ValueError as e:
+            raise run_control_lib.CommandError(str(e))
+        vram_before = run_controller.current_vram()
+        pause_restore = run_control_lib.offload_modules_for_pause([accelerator.unwrap_model(transformer)], accelerator.device)
+        clean_memory_on_device(accelerator.device)
+        run_controller.set_paused(True, step=global_step)
+        return {"vram_before": vram_before, "vram_after": run_controller.current_vram()}
+
+    def command_resume(command: dict) -> dict:
+        nonlocal pause_restore
+        if not run_controller.paused:
+            raise run_control_lib.CommandError("the training is not paused")
+        run_control_lib.restore_modules_after_pause(pause_restore)
+        pause_restore = []
+        return {"paused_sec": run_controller.set_paused(False, step=global_step)}
+
+    command_handlers = {
+        "sample": command_sample,
+        "save": command_save,
+        "save_state": command_save_state,
+        "stop": command_stop,
+        "pause": command_pause,
+        "resume": command_resume,
+    }
+
     for epoch in range(epoch_to_start, num_train_epochs):
         accelerator.print(f"\nepoch {epoch + 1}/{num_train_epochs}")
         current_epoch.value = epoch + 1
+        run_controller.on_epoch_start(epoch=epoch + 1)
         if train_audio_sampler is not None:
             sync_dataset_group_epoch_without_loading(train_dataset_group, epoch + 1, logger=logger)
             audio_indices, non_audio_indices = split_concat_indices_by_audio(train_dataset_group)
@@ -2146,6 +2255,7 @@ def train(self, args):
 
         for step, batch in enumerate(train_dataloader):
             if handle_dashboard_stop_request(global_step, epoch, step):
+                run_controller.finish("stopped")
                 return
 
             # mid-epoch resume: skip batches already processed before checkpoint
@@ -2153,6 +2263,7 @@ def train(self, args):
                 steps_to_skip_in_epoch -= 1
                 continue
 
+            run_controller.on_batch_fetched(batch, global_step=global_step)
             _step_start_time = time.perf_counter()
             _data_wait_time = max(0.0, _step_start_time - _prev_step_end_time)
             # VRAM spike tracing for first iteration
@@ -2599,6 +2710,12 @@ def train(self, args):
                 # # min snr gamma, scale v pred loss like noise pred, v pred like loss, debiased estimation etc.
                 # loss = self.post_process_loss(loss, args, timesteps, noise_scheduler)
 
+                if run_controller.records_sample_losses:  # --run_control's loss.jsonl: per sample, before the batch mean
+                    if dict_output:
+                        run_controller.disable_loss_log("the joint audio / video loss of this trainer has no per-sample loss")
+                    else:
+                        run_controller.record_sample_losses(batch, timesteps, loss)
+
                 if not dict_output:
                     loss = loss.mean()  # mean loss over all elements in batch
                     if differential_guidance_original_loss is not None:
@@ -3035,11 +3152,20 @@ def train(self, args):
                                         "loss_count": len(loss_recorder.loss_list),
                                     },
                                 )
+                                run_controller.record_state(_state_dir, step=global_step)
 
                             remove_step_no = train_utils.get_remove_step_no(args, global_step)
                             if remove_step_no is not None:
                                 remove_ckpt_name = train_utils.get_step_ckpt_name(args.output_name, remove_step_no)
                                 remove_model(remove_ckpt_name)
+                    set_trainer_train_mode()
+
+                # run control commands (sample / save / save_state / stop / pause / resume) at this step boundary
+                if run_controller.paused or run_controller.has_commands():
+                    set_trainer_eval_mode()
+                    run_controller.process_commands(command_handlers, step=global_step)
+                    if run_controller.paused:  # the models were offloaded by `pause`: wait for `resume` (or `stop`)
+                        run_controller.wait_while_paused(command_handlers, step=global_step)
                     set_trainer_train_mode()
 
             current_loss = loss.detach().item()
@@ -3129,6 +3255,14 @@ def train(self, args):
 
                                 tracker.log({"lr/automagic_lrs": wandb.Histogram(lr_tensor.cpu().numpy())}, step=global_step)
 
+            if run_controller.enabled:  # status.json (the step logs only when the status is written)
+                rc_logs = None
+                if run_controller.status_due():
+                    rc_logs = logs if len(accelerator.trackers) > 0 else self.generate_step_logs(
+                        args, current_loss, avr_loss, lr_scheduler, lr_descriptions, optimizer, keys_scaled, mean_norm, maximum_norm
+                    )
+                run_controller.on_step_end(global_step=global_step, loss=current_loss, average_loss=avr_loss, logs=rc_logs)
+
             # GUI dashboard per-step metrics
             if gui_metrics is not None:
                 step_time = time.perf_counter() - _step_start_time
@@ -3169,10 +3303,14 @@ def train(self, args):
 
             _prev_step_end_time = time.perf_counter()
             if handle_dashboard_stop_request(global_step, epoch, step + 1):
+                run_controller.finish("stopped")
                 return
 
-            if global_step >= args.max_train_steps:
+            if global_step >= args.max_train_steps or run_controller.stop_requested:
                 break
+
+        if run_controller.stop_requested:
+            break  # skip the validation, the saving and the sampling at the end of the epoch
 
         # ensure skip counter doesn't carry into next epoch (e.g. if dataset shrunk)
         steps_to_skip_in_epoch = 0
@@ -3224,6 +3362,7 @@ def train(self, args):
                             "loss_count": len(loss_recorder.loss_list),
                         },
                     )
+                    run_controller.record_state(_state_dir, step=global_step)
 
         offload_epoch_sample_optimizer = bool(getattr(args, "offload_optimizer_during_validation", False)) and (
             should_sample_images(args, global_step, epoch=epoch + 1)
@@ -3236,8 +3375,21 @@ def train(self, args):
         ):
             sample_images_with_optional_ema(epoch + 1, global_step)
         set_trainer_train_mode()
+        run_controller.on_epoch_end(global_step=global_step, average_loss=loss_recorder.moving_average)
 
         # end of epoch
+
+    if run_controller.stop_requested:
+        # stopped by a run control command: the model and the state were saved by it with the name of the step
+        if gui_metrics is not None:
+            gui_metrics.update_status(
+                step=global_step, max_steps=args.max_train_steps, epoch=epoch + 1, max_epochs=num_train_epochs, status="stopped"
+            )
+            gui_metrics.close()
+        accelerator.end_training()
+        run_controller.finish("stopped")
+        logger.info(f"training is stopped by a run control command at step {global_step}")
+        return
 
     # metadata["ss_epoch"] = str(num_train_epochs)
     metadata["ss_training_finished_at"] = str(time.time())
@@ -3271,9 +3423,12 @@ def train(self, args):
                 "loss_count": len(loss_recorder.loss_list),
             },
         )
+        run_controller.record_state(_state_dir, step=global_step)
 
     if is_main_process:
         ckpt_name = train_utils.get_last_ckpt_name(args.output_name)
         save_checkpoint_with_optional_ema(ckpt_name, network, global_step, num_train_epochs, force_sync_upload=True)
 
         logger.info("model saved.")
+
+    run_controller.finish()

@@ -272,6 +272,9 @@ def _add_training_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="enable CPU offloading of activation for gradient checkpointing / gradient checkpointing時に活性化のCPUオフロードを有効にする",
     )
+    from musubi_tuner.training import partial_checkpointing
+
+    partial_checkpointing.add_args(parser)
     parser.add_argument(
         "--gradient_accumulation_steps",
         type=int,
@@ -349,6 +352,14 @@ def _add_logging_args(parser: argparse.ArgumentParser) -> None:
         help="log gradient norm metrics (grad/norm, grad/mean_norm, grad/max, pre-clipping) to the tracker."
         " Adds a small per-step GPU sync overhead"
         " / 勾配ノルムのメトリクス（grad/norm, grad/mean_norm, grad/max、クリッピング前）をトラッカーに出力する。ステップごとにわずかなGPU同期のオーバーヘッドが発生する",
+    )
+    parser.add_argument(
+        "--run_control",
+        action="store_true",
+        help="write status, event and per-sample loss files to `<output_dir>/<output_name>_run` and accept commands"
+        " (sample / save / save_state / stop / pause / resume) from its `commands` folder (kohya-ss sd-scripts run control;"
+        " training/run_control.py) / 学習の状態・イベント・サンプルごとの loss を `<output_dir>/<output_name>_run` に書き出し、"
+        "その `commands` フォルダのコマンドを受け付ける",
     )
 
 

@@ -38,6 +38,7 @@ from musubi_tuner.ltx2_train_network import (
 )
 from musubi_tuner.ltx_2.env import apply_ltx2_tweaks
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.accelerator_setup import clean_memory_on_device, prepare_accelerator
 from musubi_tuner.training.parser_common import read_config_from_file, setup_parser_common
 from musubi_tuner.training.sampling_prompts import should_sample_images
@@ -1490,6 +1491,7 @@ class LTX2SliderTrainer:
                     args.gradient_checkpointing_cpu_offload,
                     blocks_to_checkpoint=blocks_to_ckpt,
                 )
+            partial_checkpointing.apply(transformer, args)
             try:
                 network.enable_gradient_checkpointing(
                     args.gradient_checkpointing_cpu_offload,

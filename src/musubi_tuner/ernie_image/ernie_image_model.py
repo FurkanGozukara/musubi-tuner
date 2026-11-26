@@ -30,6 +30,7 @@ from torch.utils.checkpoint import checkpoint
 
 from musubi_tuner.modules.attention import AttentionParams, attention
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
+from musubi_tuner.training import partial_checkpointing
 
 logger = logging.getLogger(__name__)
 
@@ -354,6 +355,7 @@ class ErnieImageTransformer2DModel(nn.Module):
         nn.init.zeros_(self.final_linear.bias)
 
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_skip_blocks = 0
 
         self.blocks_to_swap = None
         self.offloader = None
@@ -374,6 +376,19 @@ class ErnieImageTransformer2DModel(nn.Module):
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
+
+    # partial gradient checkpointing (training/partial_checkpointing.py)
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: every layer (36)."""
+        return len(self.layers)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """The last ``skip`` layers keep their activations instead of recomputing them in the backward pass; 0 checkpoints
+        every layer."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(
+            skip, self.checkpointed_block_count, "ERNIE-Image"
+        )
 
     def enable_block_swap(self, num_blocks: int, config: BlockSwapConfig):
         self.blocks_to_swap = num_blocks
@@ -498,11 +513,16 @@ class ErnieImageTransformer2DModel(nn.Module):
         )
 
         # Transformer layers
+        num_layers = len(self.layers)
         for index, layer in enumerate(self.layers):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
 
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            if (
+                torch.is_grad_enabled()
+                and self.gradient_checkpointing
+                and partial_checkpointing.block_is_checkpointed(index, num_layers, self.gradient_checkpointing_skip_blocks)
+            ):
                 x = checkpoint(layer, x, freqs_cis, temb, attn_params, use_reentrant=False)
             else:
                 x = layer(x, freqs_cis, temb, attn_params)

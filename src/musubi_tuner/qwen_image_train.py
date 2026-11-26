@@ -37,6 +37,7 @@ from musubi_tuner.training.metadata import (
     SS_METADATA_MINIMUM_KEYS,
 )
 from musubi_tuner.training.parser_common import read_config_from_file, setup_parser_common, add_argument_if_absent
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.sampling_prompts import should_sample_images
 from musubi_tuner.training.timesteps import compute_loss_weighting_for_sd3
 import logging
@@ -276,6 +277,7 @@ class QwenImageTrainer(QwenImageNetworkTrainer):
 
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
 
         # prepare optimizer, data loader etc.
         accelerator.print("prepare optimizer, data loader etc.")

@@ -20,6 +20,7 @@ import torch
 from safetensors.torch import save_file
 
 from musubi_tuner.kandinsky6_train_network import Kandinsky6NetworkTrainer, kandinsky6_setup_parser
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.parser_common import read_config_from_file, setup_parser_common
 from musubi_tuner.training.trainer_base import DenseResumeCursor
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, mem_eff_save_file
@@ -288,6 +289,7 @@ class Kandinsky6Trainer(Kandinsky6NetworkTrainer):
         logger.info("Kandinsky 6 dense training updates %.3fB parameters", trainable / 1e9)
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
         return Kandinsky6FullFinetuneModule(
             transformer,
             save_weights=not args.debug_no_save_weights,

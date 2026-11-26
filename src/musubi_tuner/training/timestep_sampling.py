@@ -18,6 +18,7 @@ from musubi_tuner.training.timesteps import (
     compute_ideogram4_shift_timestep,
     compute_loss_weighting_for_sd3,
     get_sigmas,
+    sigma_mode_indices,
     truncated_logit_normal_indices,
 )
 from musubi_tuner.utils import train_utils
@@ -265,7 +266,7 @@ def get_noisy_model_input_and_timesteps(
             # indices = (u * noise_scheduler.config.num_train_timesteps).long()
             t_min = args.min_timestep if args.min_timestep is not None else 0
             t_max = args.max_timestep if args.max_timestep is not None else 1000
-            indices = (u * (t_max - t_min) + t_min).long()
+            indices = sigma_mode_indices(u, t_min, t_max, noise_scheduler.timesteps)
 
         timesteps = noise_scheduler.timesteps[indices].to(device=device)  # 1 to 1000
 

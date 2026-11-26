@@ -38,7 +38,8 @@ from musubi_tuner.flux_2.flux2_models import (
 )
 from musubi_tuner.modules.attention import AttentionParams
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
-from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
+from musubi_tuner.training import partial_checkpointing
+from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper, to_device
 
 # Linear weights of the blocks; the small modulation / embedding / output layers stay in full precision
 FP8_OPTIMIZATION_TARGET_KEYS = ["content_mode_blocks", "txt_mode_blocks", "single_blocks"]
@@ -84,6 +85,9 @@ class _Flux3BlockBase(nn.Module):
     share this layout and their parameter names). Each kind runs through ``forward`` (``__call__``), so the block-swap
     offloaders' backward hooks fire."""
 
+    # partial gradient checkpointing (Flux3.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
+
     def __init__(self, hidden_size: int, num_heads: int, mlp_ratio: float):
         super().__init__()
         self.num_heads = num_heads
@@ -125,7 +129,9 @@ class _Flux3BlockBase(nn.Module):
         return self.attn_out(attn) + self.mlp_out(self.mlp_act(mlp))
 
     def _checkpointed(self, fn, *args):
-        if self.training and self.gradient_checkpointing:
+        if self.checkpoint_skipped and self.activation_cpu_offloading:
+            args = to_device(args, self.q_proj.weight.device)  # the last checkpointed block returned its output on the CPU
+        if self.training and self.gradient_checkpointing and not self.checkpoint_skipped:
             if self.activation_cpu_offloading:
                 fn = create_cpu_offloading_wrapper(fn, self.q_proj.weight.device)
             return checkpoint(fn, *args, use_reentrant=False)
@@ -249,6 +255,37 @@ class Flux3(nn.Module):
         blocks = [b for m in CONTENT_MODES for b in self.content_mode_blocks[m]]
         return blocks + list(self.txt_mode_blocks) + list(self.single_blocks)
 
+    def _blocks_in_forward_order(self) -> list[_Flux3BlockBase]:
+        # per depth: the image stream's, the reference stream's (run only with references) and the text's early block;
+        # then the joint blocks
+        early = [
+            block
+            for d in range(len(self.txt_mode_blocks))
+            for block in [self.content_mode_blocks[m][d] for m in CONTENT_MODES] + [self.txt_mode_blocks[d]]
+        ]
+        return early + list(self.single_blocks)
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: 5 x 3 early blocks (image, reference and text
+        stream per depth) and the 28 joint blocks. A text-to-image run never runs the reference stream, so skipping its
+        blocks changes nothing there."""
+        return len(self._blocks_in_forward_order())
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks the forward runs
+        keep their activations instead of recomputing them in the backward pass; 0 checkpoints every block. 1 to 28 skip
+        joint blocks only."""
+        blocks = self._blocks_in_forward_order()
+        total = len(blocks)
+        skip = partial_checkpointing.validate_skip(skip, total, "FLUX.3")
+        self.gradient_checkpointing_skip_blocks = skip
+        if skip:
+            print(f"FLUX.3: partial gradient checkpointing, {total - skip} of {total} blocks checkpointed (the last {skip} keep their activations)")
+        for index, block in enumerate(blocks):
+            block = getattr(block, "_orig_mod", block)  # a compiled block
+            block.checkpoint_skipped = not partial_checkpointing.block_is_checkpointed(index, total, skip)
+
     def enable_block_swap(self, num_blocks: int, config: BlockSwapConfig):
         """Swap ``num_blocks`` of the 28 joint blocks (at least two stay resident, Guardrail 9)."""
         assert 0 < num_blocks <= self.num_single_blocks - 2, (
@@ -352,7 +389,12 @@ class Flux3(nn.Module):
         del early_mod, early_mod_txt
 
         lengths = [streams[m].shape[1] for m in active]
-        img = torch.cat([streams[m] for m in active], dim=1)
+        parts = [streams[m] for m in active]
+        if len({part.device for part in parts}) > 1:
+            # activation offloading with skipped early blocks: a checkpointed stream's output came back on the CPU
+            parts = [part.to(vec_image.device) for part in parts]
+        img = torch.cat(parts, dim=1)
+        del parts
         del streams
         pe_joint = torch.cat((pe_ctx, torch.cat([pe[m] for m in active], dim=2)), dim=2)
         del pe, pe_ctx

@@ -1280,6 +1280,38 @@ def warn_if_h2d_only_ignored(args: argparse.Namespace) -> bool:
     return True
 
 
+def validate_ltx2_gradient_checkpointing_skip_blocks(args: argparse.Namespace) -> None:
+    """Refuse --gradient_checkpointing_skip_blocks with LTX options that lay out or offload the checkpointed blocks their
+    own way, before the model loads (``LTXModel.set_gradient_checkpointing_skip_blocks`` checks the built model too).
+    Without --gradient_checkpointing the shared ``partial_checkpointing.apply`` only warns."""
+    from musubi_tuner.training import partial_checkpointing
+
+    skip = partial_checkpointing.requested_skip_blocks(args)
+    if skip == 0 or not getattr(args, "gradient_checkpointing", False):
+        return
+    conflicts = []
+    blocks_to_checkpoint = getattr(args, "blocks_to_checkpoint", -1)
+    if blocks_to_checkpoint is not None and int(blocks_to_checkpoint) != -1:
+        conflicts.append(
+            f"--blocks_to_checkpoint {int(blocks_to_checkpoint)} (LTX's own block range addresses the blocks from the "
+            "other end; leave it at -1)"
+        )
+    for name, why in (
+        ("ltx2_partial_gradient_checkpointing", "LTX's own partial checkpointing keeps the first blocks' activations"),
+        ("gradient_checkpointing_cpu_offload", "an LTX block with activation offload also moves its weights"),
+        ("blockwise_checkpointing", ""),
+        ("ltx2_bounded_activation_offload", ""),
+        ("ltx2_model_parallel", ""),
+        ("ltx2_remote_stage", ""),
+    ):
+        if getattr(args, name, False):
+            conflicts.append(f"--{name}" + (f" ({why})" if why else ""))
+    if int(getattr(args, "blocks_to_swap", 0) or 0) > 0:
+        conflicts.append("--blocks_to_swap (a skipped block keeps its weights for the backward pass)")
+    if conflicts:
+        raise ValueError(f"--gradient_checkpointing_skip_blocks {skip} cannot be combined with " + "; ".join(conflicts))
+
+
 def validate_ltx2_low_ram_load(args) -> None:
     """Reject --ltx2_low_ram_load combinations that would silently do nothing or break."""
     if not getattr(args, "ltx2_low_ram_load", False):
@@ -1400,6 +1432,7 @@ class LTX2NetworkTrainer(LTX2SamplingMixin, NetworkTrainer):
         normalize_legacy_int4_convrot_args(args)
         warn_if_h2d_only_ignored(args)
         validate_ltx2_low_ram_load(args)
+        validate_ltx2_gradient_checkpointing_skip_blocks(args)
         if getattr(args, "debug_dataset", False):
             self._debug_dataset_and_exit(args)
             return

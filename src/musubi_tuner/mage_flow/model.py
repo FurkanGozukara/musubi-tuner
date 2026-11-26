@@ -12,6 +12,7 @@ from safetensors.torch import load_file
 
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
 from musubi_tuner.modules.fp8_optimization_utils import apply_fp8_monkey_patch, optimize_state_dict_with_fp8
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 
 from .layers import AdaLayerNormContinuous, MageFlowEmbedRope, MageFlowTimestepProjEmbeddings, MageFlowTransformerBlock
@@ -63,6 +64,20 @@ class MageFlow(nn.Module):
         self.blocks_to_swap = 0
         self.offloader = None
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0
+
+    # partial gradient checkpointing (training/partial_checkpointing.py)
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: every transformer block."""
+        return len(self.transformer_blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """The last ``skip`` blocks keep their activations instead of recomputing them in the backward pass; 0 checkpoints
+        every block."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(
+            skip, self.checkpointed_block_count, "Mage-Flow"
+        )
 
     def set_gradient_checkpointing(self, enabled: bool = True) -> None:
         self.checkpoint = enabled
@@ -135,11 +150,16 @@ class MageFlow(nn.Module):
         timestep_embedding = self.time_text_embed(packed.timesteps.to(image.dtype), image)
         device = image.device
         offload_activations = self.training and self.checkpoint and self.activation_cpu_offloading
+        num_blocks = len(self.transformer_blocks)
 
         for block_index, block in enumerate(self.transformer_blocks):
             if self.offloader is not None:
                 self.offloader.wait_for_block(block_index)
-            if self.training and self.checkpoint:
+            if (
+                self.training
+                and self.checkpoint
+                and partial_checkpointing.block_is_checkpointed(block_index, num_blocks, self.gradient_checkpointing_skip_blocks)
+            ):
                 text, image = torch.utils.checkpoint.checkpoint(
                     create_cpu_offloading_wrapper(block, device) if offload_activations else block,
                     image,
@@ -151,6 +171,9 @@ class MageFlow(nn.Module):
                     use_reentrant=False,
                 )
             else:
+                if offload_activations and image.device != device:
+                    # partial checkpointing: the last checkpointed block returned its outputs on the CPU
+                    text, image = text.to(device), image.to(device)
                 text, image = block(
                     hidden_states=image,
                     encoder_hidden_states=text,

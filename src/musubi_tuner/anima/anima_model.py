@@ -32,7 +32,8 @@ from torch.utils.checkpoint import checkpoint
 
 from musubi_tuner.modules.attention import AttentionParams, attention
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
-from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
+from musubi_tuner.training import partial_checkpointing
+from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper, to_device
 
 # Linear weights of the 28 blocks (FP8 scaled); the modulations, norms, embedders, final layer and the LLM adapter keep
 # the checkpoint's precision
@@ -227,6 +228,8 @@ class Attention(nn.Module):
 class _CheckpointMixin:
     gradient_checkpointing = False
     activation_cpu_offloading = False
+    # partial gradient checkpointing (Anima.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
     # set by the trainable block-swap ring (full fine-tuning): a checkpointed block's recompute waits for its weights
     recompute_wait: Optional[Callable[[], None]] = None
 
@@ -239,7 +242,9 @@ class _CheckpointMixin:
         self.activation_cpu_offloading = False
 
     def _run(self, fn, device: torch.device, *args):
-        if self.training and self.gradient_checkpointing and torch.is_grad_enabled():
+        if self.checkpoint_skipped and self.activation_cpu_offloading:
+            args = to_device(args, device)  # the last checkpointed block returned its output on the CPU
+        if self.training and self.gradient_checkpointing and not self.checkpoint_skipped and torch.is_grad_enabled():
             if self.activation_cpu_offloading:
                 fn = create_cpu_offloading_wrapper(fn, device)
             kwargs = {"use_reentrant": False}
@@ -459,6 +464,24 @@ class Anima(nn.Module):
         for block in self.blocks:
             block.disable_gradient_checkpointing()
         print("Anima: Gradient checkpointing disabled.")
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: every DiT block (28 in Anima-Preview, 40 in
+        Anima-2.9B; the LLM adapter is not checkpointed)."""
+        return len(self.blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block."""
+        total = self.checkpointed_block_count
+        skip = partial_checkpointing.validate_skip(skip, total, "Anima")
+        self.gradient_checkpointing_skip_blocks = skip
+        if skip:
+            print(f"Anima: partial gradient checkpointing, {total - skip} of {total} blocks checkpointed (the last {skip} keep their activations)")
+        for index, block in enumerate(self.blocks):
+            block = getattr(block, "_orig_mod", block)  # a compiled block
+            block.checkpoint_skipped = not partial_checkpointing.block_is_checkpointed(index, total, skip)
 
     def enable_block_swap(self, num_blocks: int, config: BlockSwapConfig):
         """Swap ``num_blocks`` of the 28 blocks (two stay resident for the backward pass, Guardrail 9)."""

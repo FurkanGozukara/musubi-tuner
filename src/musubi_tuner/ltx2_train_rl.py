@@ -40,6 +40,7 @@ from musubi_tuner.ltx2_lora_ema import LoraEMA
 from musubi_tuner.ltx2_rollout_cache import RolloutCacheReader
 from musubi_tuner.ltx_2.utils import to_denoised
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.accelerator_setup import prepare_accelerator
 from musubi_tuner.training.parser_common import read_config_from_file, setup_parser_common
 from musubi_tuner.training.trainer_ext import NetworkTrainer
@@ -134,6 +135,7 @@ class LTX2RLTrainer:
 
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
             try:
                 network.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
             except TypeError:

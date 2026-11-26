@@ -9,6 +9,7 @@ from accelerate import init_empty_weights
 
 import logging
 
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.lora_utils import load_safetensors_with_lora_and_fp8
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen
@@ -348,6 +349,8 @@ WAN_CROSSATTENTION_CLASSES = {
 
 
 class WanAttentionBlock(nn.Module):
+    # partial gradient checkpointing (WanModel.set_gradient_checkpointing_skip_blocks): this block keeps its activations
+    checkpoint_skipped = False
 
     def __init__(
         self,
@@ -459,6 +462,11 @@ class WanAttentionBlock(nn.Module):
         return x
 
     def forward(self, x, e, seq_lens, grid_sizes, freqs, context, context_lens):
+        if self.training and self.gradient_checkpointing and self.checkpoint_skipped:
+            # with activation CPU offload the last checkpointed block returned its output on the CPU
+            if x.device != self.modulation.device:
+                x = x.to(self.modulation.device)
+            return self._forward(x, e, seq_lens, grid_sizes, freqs, context, context_lens)
         if self.training and self.gradient_checkpointing:
             forward_fn = self._forward
             if self.activation_cpu_offloading:
@@ -685,6 +693,7 @@ class WanModel(nn.Module):  # ModelMixin, ConfigMixin):
 
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0
 
         # offloading
         self.blocks_to_swap = None
@@ -744,6 +753,22 @@ class WanModel(nn.Module):  # ModelMixin, ConfigMixin):
             block.disable_gradient_checkpointing()
 
         print(f"WanModel: Gradient checkpointing disabled.")
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order (Wan 2.1 / 2.2 14B: 40, 1.3B / 5B: 30)."""
+        return len(self.blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block. Wan 2.2 trains its
+        high- and low-noise experts in this one module (the trainer swaps their weights in), so both get the setting."""
+        total = len(self.blocks)
+        skip = partial_checkpointing.validate_skip(skip, total, "Wan")
+        self.gradient_checkpointing_skip_blocks = skip
+        for index, block in enumerate(self.blocks):
+            block = getattr(block, "_orig_mod", block)  # a compiled block
+            block.checkpoint_skipped = not partial_checkpointing.block_is_checkpointed(index, total, skip)
 
     def enable_block_swap(self, blocks_to_swap: int, config: BlockSwapConfig):
         self.blocks_to_swap = blocks_to_swap

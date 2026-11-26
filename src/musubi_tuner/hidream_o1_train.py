@@ -1,5 +1,6 @@
 import argparse
 from musubi_tuner.training.parser_common import add_argument_if_absent
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.sample_text_encoder import sample_prompt_inputs
 import json
 import math
@@ -235,6 +236,7 @@ class HiDreamO1Trainer(HiDreamO1NetworkTrainer):
 
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
 
         accelerator.print("prepare optimizer, data loader etc.")
 

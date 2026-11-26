@@ -63,18 +63,26 @@ from musubi_tuner.utils import huggingface_utils, model_utils, train_utils, sai_
 
 # Helpers that used to live alongside NetworkTrainer in hv_train_network.py.
 # Imported by name so existing method bodies keep working unchanged.
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.sample_text_encoder import sample_prompt_inputs
 from musubi_tuner.training.accelerator_setup import (
     clean_memory_on_device,
     collator_class,
     prepare_accelerator,
 )
-from musubi_tuner.training.sampling_prompts import should_sample_at_epoch_end, should_sample_images
+from musubi_tuner.training.sampling_prompts import (
+    forced_sampling,
+    scheduled_sample_parameters,
+    should_sample_at_epoch_end,
+    should_sample_images,
+)
+from musubi_tuner.training import run_control as run_control_lib
 from musubi_tuner.training.timesteps import (
     compute_density_for_timestep_sampling,
     compute_ideogram4_shift_timestep,
     compute_loss_weighting_for_sd3,
     get_sigmas,
+    sigma_mode_indices,
     truncated_logit_normal_indices,
 )
 
@@ -896,7 +904,7 @@ class NetworkTrainer:
             # indices = (u * noise_scheduler.config.num_train_timesteps).long()
             t_min = args.min_timestep if args.min_timestep is not None else 0
             t_max = args.max_timestep if args.max_timestep is not None else 1000
-            indices = (u * (t_max - t_min) + t_min).long()
+            indices = sigma_mode_indices(u, t_min, t_max, noise_scheduler.timesteps)
 
             timesteps = noise_scheduler.timesteps[indices].to(device=device)  # 1 to 1000
 
@@ -1393,6 +1401,9 @@ class NetworkTrainer:
         loss = torch.nn.functional.mse_loss(output.pred.to(network_dtype), output.target, reduction="none")
         if weighting is not None:
             loss = loss * weighting
+        run_controller = getattr(self, "_run_controller", None)
+        if run_controller is not None and run_controller.records_sample_losses:  # --run_control's loss.jsonl
+            run_controller.record_sample_losses(getattr(self, "_run_control_batch", None), timesteps, loss)
         return loss.mean(), {}
 
     def on_transformer_loaded(
@@ -1844,6 +1855,7 @@ class NetworkTrainer:
 
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
             network.enable_gradient_checkpointing()  # may have no effect
 
         # net_kwargs is reconstructed in the metadata phase from args.network_args
@@ -2178,6 +2190,38 @@ class NetworkTrainer:
         loss_recorder = train_utils.LossRecorder()
         del train_dataset_group
 
+        # observation and control of the training from outside (--run_control, training/run_control.py); no-op without it.
+        # The per-sample loss comes from the default compute_loss (dense fine-tuning, the plain LoRA trainers); trainers
+        # with their own loss (Kandinsky 6, MiniMax H3) write no loss.jsonl and say so in status.json.
+        run_controller = run_control_lib.create_run_controller(args, accelerator.is_main_process)
+        self._run_controller = run_controller
+        self._run_control_batch = None
+        if run_controller.enabled:
+            own_loss = (
+                type(self).compute_loss is not NetworkTrainer.compute_loss
+                or type(self).process_batch is not NetworkTrainer.process_batch
+            )
+            run_controller.start(
+                run_control_lib.build_manifest(
+                    args,
+                    metadata,
+                    training={
+                        "max_train_steps": args.max_train_steps,
+                        "num_train_epochs": num_train_epochs,
+                        "num_batches_per_epoch": len(train_dataloader),
+                        "gradient_accumulation_steps": args.gradient_accumulation_steps,
+                        "num_processes": accelerator.num_processes,
+                        "initial_global_step": global_step,
+                    },
+                ),
+                max_train_steps=args.max_train_steps,
+                num_train_epochs=num_train_epochs,
+                global_step=global_step,
+                loss_log=f"{type(self).__name__} computes its own loss (no per-sample loss)" if own_loss else None,
+            )
+            if accelerator.num_processes > 1:
+                run_controller.disable_commands("commands are not supported in multi-process training")
+
         # function for saving/removing
         save_dtype = train_utils.resolve_save_dtype(
             args.save_precision, getattr(args, "full_fp16", False), getattr(args, "full_bf16", False)
@@ -2226,6 +2270,7 @@ class NetworkTrainer:
             metadata_to_save.update(sai_metadata)
 
             unwrapped_nw.save_weights(ckpt_file, save_dtype, metadata_to_save)
+            run_controller.record_checkpoint(ckpt_file, step=steps)
             if args.huggingface_repo_id is not None:
                 huggingface_utils.upload(args, ckpt_file, "/" + ckpt_name, force_sync_upload=force_sync_upload)
 
@@ -2239,24 +2284,30 @@ class NetworkTrainer:
                     accelerator.print(f"removing old checkpoint: {path}")
                     os.remove(path)
 
-        def _do_sample(epoch_arg, steps_arg):
-            if not should_sample_images(args, steps_arg, epoch_arg):
-                return
+        def _do_sample(epoch_arg, steps_arg, forced_parameters=None):
+            """Samples when due; with ``forced_parameters`` (a run control `sample` command, inside `forced_sampling()`)
+            those prompts now. Returns the files written to the sample folder (when --run_control records them)."""
+            if forced_parameters is None and not should_sample_images(args, steps_arg, epoch_arg):
+                return []
+            # reserved prompts (--s 0) are encoded but only sampled by a run control command
+            parameters = scheduled_sample_parameters(sample_parameters) if forced_parameters is None else forced_parameters
             # LoRA network / rank / module dropout only act in training mode: samples show the trained weights
             network_was_training = network.training
             network.eval()
             try:
-                self.on_before_sample_images(
-                    accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, network, sample_parameters, dit_dtype
-                )
-                try:
-                    self.sample_images(
-                        accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, sample_parameters, dit_dtype
+                with run_controller.watch_samples(args, step=steps_arg) as saved:
+                    self.on_before_sample_images(
+                        accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, network, parameters, dit_dtype
                     )
-                finally:
-                    self.on_after_sample_images(
-                        accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, network, sample_parameters, dit_dtype
-                    )
+                    try:
+                        self.sample_images(
+                            accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, parameters, dit_dtype
+                        )
+                    finally:
+                        self.on_after_sample_images(
+                            accelerator, args, epoch_arg, steps_arg, sample_resources, transformer, network, parameters, dit_dtype
+                        )
+                return saved
             finally:
                 if network_was_training:
                     network.train()
@@ -2283,11 +2334,82 @@ class NetworkTrainer:
 
         optimizer_train_fn()  # Set training mode
 
+        # run control commands (training/run_control.py), executed after an optimizer step in the eval mode of the
+        # optimizer with this loop's own sampling and saving; `global_step` and `epoch` are the values at that time
+        def command_sample(command: dict) -> dict:
+            try:  # everything is checked before the sampling starts: an error in the middle of it cannot be recovered
+                parameters = run_control_lib.build_forced_sample_parameters(
+                    sample_parameters, command.get("prompts"), command.get("indices"), command.get("overrides")
+                )
+            except ValueError as e:
+                raise run_control_lib.CommandError(str(e))
+            with forced_sampling():
+                saved = _do_sample(None, global_step, forced_parameters=parameters)
+            if not saved:
+                raise run_control_lib.CommandError("no sample was generated. see the log of the training")
+            return {"files": [os.path.abspath(path) for path in saved]}
+
+        def command_save(command: dict) -> dict:
+            ckpt_name = train_utils.get_step_ckpt_name(args.output_name, global_step)
+            save_model(ckpt_name, accelerator.unwrap_model(network), global_step, epoch)
+            return {"path": os.path.abspath(os.path.join(args.output_dir, ckpt_name))}
+
+        def command_save_state(command: dict) -> dict:
+            state_dir = train_utils.save_state_stepwise(args, accelerator, global_step)
+            run_controller.record_state(state_dir, step=global_step)
+            return {"path": os.path.abspath(state_dir)}
+
+        def command_stop(command: dict) -> dict:
+            # the checkpoint and the state have the name of the step, so that they are not taken as the final ones
+            result = {}
+            if command.get("save", True):
+                result["checkpoint"] = command_save(command)["path"]
+            if command.get("save_state", True):
+                result["state"] = command_save_state(command)["path"]
+            run_controller.request_stop()
+            return result
+
+        pause_restore = []
+
+        def command_pause(command: dict) -> dict:
+            nonlocal pause_restore
+            if run_controller.paused:
+                raise run_control_lib.CommandError("the training is already paused")
+            try:
+                run_control_lib.verify_pause_supported(args, accelerator)
+            except ValueError as e:
+                raise run_control_lib.CommandError(str(e))
+            vram_before = run_controller.current_vram()
+            pause_restore = run_control_lib.offload_modules_for_pause(
+                [accelerator.unwrap_model(transformer)], accelerator.device
+            )
+            clean_memory_on_device(accelerator.device)
+            run_controller.set_paused(True, step=global_step)
+            return {"vram_before": vram_before, "vram_after": run_controller.current_vram()}
+
+        def command_resume(command: dict) -> dict:
+            nonlocal pause_restore
+            if not run_controller.paused:
+                raise run_control_lib.CommandError("the training is not paused")
+            run_control_lib.restore_modules_after_pause(pause_restore)
+            pause_restore = []
+            return {"paused_sec": run_controller.set_paused(False, step=global_step)}
+
+        command_handlers = {
+            "sample": command_sample,
+            "save": command_save,
+            "save_state": command_save_state,
+            "stop": command_stop,
+            "pause": command_pause,
+            "resume": command_resume,
+        }
+
         for epoch in range(epoch_to_start, num_train_epochs):
             if global_step >= args.max_train_steps:
                 break
             accelerator.print(f"\nepoch {epoch + 1}/{num_train_epochs}")
             current_epoch.value = epoch + 1
+            run_controller.on_epoch_start(epoch=epoch + 1)
 
             metadata["ss_epoch"] = str(epoch + 1)
 
@@ -2314,6 +2436,8 @@ class NetworkTrainer:
                 self._dense_resume_rng_state = None
             for step, batch in enumerate(epoch_iterator, start=enumerate_start):
                 # torch.compiler.cudagraph_mark_step_begin() # for cudagraphs
+                run_controller.on_batch_fetched(batch, global_step=global_step)
+                self._run_control_batch = batch if run_controller.records_sample_losses else None
 
                 latents = batch["latents"]
 
@@ -2402,11 +2526,23 @@ class NetworkTrainer:
 
                                 if args.save_state:
                                     train_utils.save_and_remove_state_stepwise(args, accelerator, global_step)
+                                    run_controller.record_state(
+                                        os.path.join(args.output_dir, train_utils.STEP_STATE_NAME.format(args.output_name, global_step)),
+                                        step=global_step,
+                                    )
 
                                 remove_step_no = train_utils.get_remove_step_no(args, global_step)
                                 if remove_step_no is not None:
                                     remove_ckpt_name = train_utils.get_step_ckpt_name(args.output_name, remove_step_no)
                                     remove_model(remove_ckpt_name)
+                        optimizer_train_fn()
+
+                    # run control commands (sample / save / save_state / stop / pause / resume) at this step boundary
+                    if run_controller.paused or run_controller.has_commands():
+                        optimizer_eval_fn()
+                        run_controller.process_commands(command_handlers, step=global_step)
+                        if run_controller.paused:  # the models were offloaded by `pause`: wait for `resume` (or `stop`)
+                            run_controller.wait_while_paused(command_handlers, step=global_step)
                         optimizer_train_fn()
 
                 current_loss = loss.detach().item()
@@ -2429,8 +2565,19 @@ class NetworkTrainer:
                     logs.update(self.extra_step_logs(args, logs))
                     accelerator.log(logs, step=global_step)
 
-                if global_step >= args.max_train_steps:
+                if run_controller.enabled:  # status.json (the step logs only when the status is written)
+                    rc_logs = None
+                    if run_controller.status_due():
+                        rc_logs = logs if len(accelerator.trackers) > 0 else self.generate_step_logs(
+                            args, current_loss, avr_loss, lr_scheduler, lr_descriptions, optimizer, keys_scaled, mean_norm, maximum_norm
+                        )
+                    run_controller.on_step_end(global_step=global_step, loss=current_loss, average_loss=avr_loss, logs=rc_logs)
+
+                if global_step >= args.max_train_steps or run_controller.stop_requested:
                     break
+
+            if run_controller.stop_requested:
+                break  # skip the saving and the sampling at the end of the epoch
 
             self.on_epoch_end(args, accelerator, network, transformer, epoch + 1)
             if dense_cursor is not None and dense_cursor.step_in_epoch >= len(train_dataloader):
@@ -2458,12 +2605,24 @@ class NetworkTrainer:
 
                     if args.save_state:
                         train_utils.save_and_remove_state_on_epoch_end(args, accelerator, epoch + 1)
+                        run_controller.record_state(
+                            os.path.join(args.output_dir, train_utils.EPOCH_STATE_NAME.format(args.output_name, epoch + 1)),
+                            step=global_step,
+                        )
 
             if should_sample_at_epoch_end(global_step, last_sampled_step):
                 _do_sample(epoch + 1, global_step)
             optimizer_train_fn()
+            run_controller.on_epoch_end(global_step=global_step, average_loss=loss_recorder.moving_average)
 
             # end of epoch
+
+        if run_controller.stop_requested:
+            # stopped by a run control command: the model and the state were saved by it with the name of the step
+            accelerator.end_training()
+            run_controller.finish("stopped")
+            logger.info(f"training is stopped by a run control command at step {global_step}")
+            return
 
         # metadata["ss_epoch"] = str(num_train_epochs)
         metadata["ss_training_finished_at"] = str(time.time())
@@ -2476,9 +2635,14 @@ class NetworkTrainer:
 
         if is_main_process and (args.save_state or args.save_state_on_train_end):
             train_utils.save_state_on_train_end(args, accelerator)
+            run_controller.record_state(
+                os.path.join(args.output_dir, train_utils.LAST_STATE_NAME.format(args.output_name)), step=global_step
+            )
 
         if is_main_process:
             ckpt_name = train_utils.get_last_ckpt_name(args.output_name)
             save_model(ckpt_name, network, global_step, num_train_epochs, force_sync_upload=True)
 
             logger.info("model saved.")
+
+        run_controller.finish()

@@ -337,6 +337,14 @@ class LTX2Wrapper(nn.Module):
             return None
         raise AttributeError("Underlying LTX2 model does not support gradient checkpointing")
 
+    @property
+    def checkpointed_block_count(self) -> int:
+        return self.model.checkpointed_block_count
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing of the wrapped LTX model (``LTXModel.set_gradient_checkpointing_skip_blocks``)."""
+        return self.model.set_gradient_checkpointing_skip_blocks(skip)
+
     def enable_block_swap(
         self,
         blocks_to_swap: int,

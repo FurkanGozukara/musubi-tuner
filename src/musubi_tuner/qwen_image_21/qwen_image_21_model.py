@@ -214,6 +214,8 @@ class FinalNorm(nn.Module):
 class QwenImage21Transformer2DModel(QwenImageTransformer2DModel):
     """Qwen-Image 2.1 single-stream transformer."""
 
+    _partial_checkpointing_name = "Qwen-Image 2.1"
+
     def __init__(
         self,
         in_channels=64,
@@ -263,6 +265,7 @@ class QwenImage21Transformer2DModel(QwenImageTransformer2DModel):
         self.norm_out = FinalNorm(self.inner_dim, eps)
         self.proj_out = nn.Linear(self.inner_dim, out_channels, bias=False)
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.activation_cpu_offloading = False
         self.blocks_to_swap = None
         self.offloader = None
@@ -385,9 +388,12 @@ class QwenImage21Transformer2DModel(QwenImageTransformer2DModel):
         for index, block in enumerate(self.transformer_blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            if torch.is_grad_enabled() and self.gradient_checkpointing and self._block_is_checkpointed(index):
                 x = self._gradient_checkpointing_func(block, x, modulation, rope, segments, target_mask)
             else:
+                if x.device != modulation.device:
+                    # partial checkpointing: the last checkpointed block returned its output on the CPU (activation offload)
+                    x = x.to(modulation.device)
                 x = block(x, modulation, rope, segments, target_mask)
             if self.blocks_to_swap:
                 self.offloader.submit_move_blocks_forward(self.transformer_blocks, index)
@@ -406,7 +412,9 @@ def canonical_weight_hook(key, tensor):
             return keys, None
         if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
             raise ValueError("Prequantized fused weights require their quantization metadata; use BF16/FP32 weights")
-        return keys, list(tensor.chunk(2, 0))
+        # own tensors, not two views of one: views share a version counter, so the fused backward pass's in-place update
+        # of one half failed the backward of the other in a block that partial checkpointing leaves unchecked
+        return keys, [part.clone() for part in tensor.chunk(2, 0)]
     return [key], None if tensor is None else [tensor]
 
 

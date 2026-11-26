@@ -16,6 +16,7 @@ import torch.nn.functional as F
 
 from musubi_tuner.modules.attention import AttentionParams, attention
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, LoRAStreamOffloader, ModelOffloader, create_offloader
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 from musubi_tuner.ideogram4.constants import (
     LLM_TOKEN_INDICATOR,
@@ -295,6 +296,7 @@ class Ideogram4Transformer(nn.Module):
         self.split_attn = split_attn
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0  # partial gradient checkpointing: the last N blocks are not checkpointed
         self.blocks_to_swap = None
         # create_offloader returns a LoRAStreamOffloader (not a ModelOffloader subclass) when the
         # BlockSwapConfig requests h2d_only streaming, so the annotation covers both implementations.
@@ -352,6 +354,22 @@ class Ideogram4Transformer(nn.Module):
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
         print("Ideogram4Transformer: Gradient checkpointing disabled.")
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: the 34 transformer blocks."""
+        return len(self.layers)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block."""
+        total = self.checkpointed_block_count
+        skip = self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(skip, total, "Ideogram 4")
+        if skip:
+            print(
+                f"Ideogram4Transformer: partial gradient checkpointing, {total - skip} of {total} blocks checkpointed "
+                f"(the last {skip} keep their activations)"
+            )
 
     def enable_block_swap(self, blocks_to_swap: int, config: BlockSwapConfig):
         self.blocks_to_swap = blocks_to_swap
@@ -477,13 +495,18 @@ class Ideogram4Transformer(nn.Module):
         cos = cos.to(h.dtype)
         sin = sin.to(h.dtype)
 
+        num_layers = len(self.layers)
+        skip = self.gradient_checkpointing_skip_blocks
         for index, layer in enumerate(self.layers):
             if self.blocks_to_swap:
                 assert self.offloader is not None
                 self.offloader.wait_for_block(index)
-            if self.gradient_checkpointing and self.training:
+            checkpointed = partial_checkpointing.block_is_checkpointed(index, num_layers, skip)
+            if self.gradient_checkpointing and self.training and checkpointed:
                 h = self._gradient_checkpointing_func(layer, h, attn_params, cos, sin, adaln_input)
             else:
+                if not checkpointed and self.activation_cpu_offloading and h.device != adaln_input.device:
+                    h = h.to(adaln_input.device)  # the last checkpointed block returned its output on the CPU
                 h = layer(h, attn_params=attn_params, cos=cos, sin=sin, adaln_input=adaln_input)
             if self.blocks_to_swap:
                 assert self.offloader is not None

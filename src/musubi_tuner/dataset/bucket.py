@@ -471,6 +471,8 @@ class BucketBatchManager:
         # of regions unless an item carries one (only when --ltx2_spatial_crop is on).
         spatial_crop_regions_per_item = []
         collect_item_keys = os.getenv("LTX2_COLLECT_BATCH_ITEM_KEYS", "0") == "1" or os.getenv("LTX2_NAN_DIAG", "0") == "1"
+        # run control's per-sample loss log (training/run_control.py sets it): the item keys and the bucket resolution
+        run_control_keys = os.getenv("MUSUBI_RUN_CONTROL_ITEM_KEYS", "0") == "1"
         item_keys = []
         latent_cache_paths = []
         audio_cache_paths = []
@@ -644,8 +646,9 @@ class BucketBatchManager:
                 [item_ref_audio_lengths[idx] for idx in sorted(item_ref_audio_lengths.keys())] if item_ref_audio_lengths else None
             )
 
-            if collect_item_keys:
+            if collect_item_keys or run_control_keys:
                 item_keys.append(item_info.item_key)
+            if collect_item_keys:
                 latent_cache_paths.append(item_info.latent_cache_path)
                 audio_cache_paths.append(audio_latent_cache_path)
                 text_cache_paths.append(item_info.text_encoder_output_cache_path)
@@ -1095,6 +1098,9 @@ class BucketBatchManager:
                     _trim_right_padded_prompt_context(batch_tensor_data, conditions)
                 batch_tensor_data["conditions"] = conditions
 
+        if run_control_keys:
+            batch_tensor_data["item_keys"] = item_keys
+            batch_tensor_data["item_bucket_reso"] = list(bucket_reso)  # (width, height[, frames])
         if collect_item_keys:
             batch_tensor_data["item_keys"] = item_keys
             batch_tensor_data["latent_cache_paths"] = latent_cache_paths

@@ -50,6 +50,7 @@ from musubi_tuner.minimax_h3.packing import (
 from musubi_tuner.modules.attention import AttentionParams, attention
 from musubi_tuner.modules.convrot_int8_utils import canonicalize_convrot_int8_key, has_comfy_quant_tensors
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, WeightTransformHooks
 
@@ -716,6 +717,7 @@ class MiniMaxH3Model(nn.Module):
 
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.blocks_to_swap = 0
         self.offloader = None
         self._execution_device = torch.device(device) if device is not None else None
@@ -773,6 +775,18 @@ class MiniMaxH3Model(nn.Module):
     def disable_gradient_checkpointing(self) -> None:
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes: the DiT blocks (50 in the released model); the token refiner's
+        blocks are never checkpointed."""
+        return len(self.blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` DiT blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block. The trainer's no-grad
+        forwards (guidance uncond probe, teacher) keep no activations either way."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(skip, len(self.blocks), "MiniMax-H3")
 
     def enable_block_swap(self, num_blocks: int, config: BlockSwapConfig) -> None:
         if num_blocks <= 0:
@@ -1060,11 +1074,19 @@ class MiniMaxH3Model(nn.Module):
             dtype=hidden_states.dtype,
         )
 
+        block_count = len(self.blocks)
         for index, block in enumerate(self.blocks):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
                 self._assert_block_device(block, index)
-            if self.gradient_checkpointing and self.training:
+            checkpointed = partial_checkpointing.block_is_checkpointed(
+                index, block_count, self.gradient_checkpointing_skip_blocks
+            )
+            if self.gradient_checkpointing and self.training and not checkpointed:
+                # partial gradient checkpointing: with activation CPU offload the last checkpointed block returned
+                # its output on the CPU
+                hidden_states = hidden_states.to(execution_device)
+            if self.gradient_checkpointing and self.training and checkpointed:
                 forward_fn = block
                 if self.activation_cpu_offloading:
                     forward_fn = create_cpu_offloading_wrapper(forward_fn, execution_device)

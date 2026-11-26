@@ -406,13 +406,14 @@ def save_and_remove_state_on_epoch_end(
             shutil.rmtree(state_dir_old)
 
 
-def save_and_remove_state_stepwise(
+def save_state_stepwise(
     args: argparse.Namespace,
     accelerator: accelerate.Accelerator,
     step_no: int,
     epoch: int = 0,
     step_in_epoch: int = 0,
-):
+) -> str:
+    """Save the state with the name of the step, without removing older states (run control `save_state`)."""
     model_name = args.output_name
 
     logger.info("")
@@ -433,6 +434,18 @@ def save_and_remove_state_stepwise(
     if args.save_state_to_huggingface:
         logger.info("uploading state to huggingface.")
         huggingface_utils.upload(args, state_dir, "/" + STEP_STATE_NAME.format(model_name, step_no))
+    return state_dir
+
+
+def save_and_remove_state_stepwise(
+    args: argparse.Namespace,
+    accelerator: accelerate.Accelerator,
+    step_no: int,
+    epoch: int = 0,
+    step_in_epoch: int = 0,
+):
+    model_name = args.output_name
+    save_state_stepwise(args, accelerator, step_no, epoch=epoch, step_in_epoch=step_in_epoch)
 
     last_n_steps = args.save_last_n_steps_state if args.save_last_n_steps_state else args.save_last_n_steps
     if last_n_steps is not None:

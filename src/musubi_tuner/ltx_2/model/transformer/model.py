@@ -34,6 +34,7 @@ from musubi_tuner.ltx_2.model.transformer.transformer_args import (
 )
 from musubi_tuner.ltx_2.utils import to_denoised
 from musubi_tuner.ltx2_model_parallel import ModelParallelTransferConfig, move_ltx2_model_parallel_activation
+from musubi_tuner.training.partial_checkpointing import block_is_checkpointed, validate_skip
 from musubi_tuner.tread import MaskInfo, TREADRouter
 
 logger = logging.getLogger(__name__)
@@ -204,6 +205,7 @@ class LTXModel(torch.nn.Module):
         super().__init__()
         self._enable_gradient_checkpointing = False
         self.activation_cpu_offloading = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.blocks_to_swap = None
         self.offloader = None
         self._ltx2_block_swap = None
@@ -1578,6 +1580,7 @@ class LTXModel(torch.nn.Module):
                 and video.enabled
                 and block.training
                 and block.gradient_checkpointing
+                and not block.checkpoint_skipped
                 and not block.activation_cpu_offloading
                 and not block.weight_cpu_offloading
                 and not force_cross_fp32
@@ -1803,6 +1806,60 @@ class LTXModel(torch.nn.Module):
 
             if hasattr(block, "enable_gradient_checkpointing"):
                 block.enable_gradient_checkpointing(activation_cpu_offloading, weight_cpu_offloading)
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order (LTX-2 / 2.3: 48 transformer blocks)."""
+        return len(self.transformer_blocks)
+
+    def _gradient_checkpointing_skip_conflicts(self) -> list[str]:
+        """What keeps partial gradient checkpointing (skipped blocks) from working on this LTX model as set up."""
+        conflicts = []
+        if not self._enable_gradient_checkpointing:
+            conflicts.append("--blocks_to_checkpoint 0, which turns gradient checkpointing off")
+        elif getattr(self, "_checkpoint_start_idx", 0) > 0:
+            conflicts.append(
+                f"--blocks_to_checkpoint {len(self.transformer_blocks) - self._checkpoint_start_idx}: LTX's own block "
+                "range (CPU offload range, or with --ltx2_partial_gradient_checkpointing the last N blocks checkpointed and "
+                "the first ones keeping their activations) addresses the blocks from the other end; leave it at -1"
+            )
+        if self.activation_cpu_offloading or any(
+            getattr(block, "activation_cpu_offloading", False) for block in self.transformer_blocks
+        ):
+            conflicts.append("--gradient_checkpointing_cpu_offload (an LTX block with activation offload also moves its weights)")
+        if getattr(self, "weight_cpu_offloading", False) or any(
+            getattr(block, "weight_cpu_offloading", False) for block in self.transformer_blocks
+        ):
+            conflicts.append("--blockwise_checkpointing")
+        if (self.blocks_to_swap or 0) > 0 or self.offloader is not None or self._ltx2_block_swap is not None:
+            conflicts.append("--blocks_to_swap")
+        if getattr(self, "_ltx2_model_parallel_block_devices", None) is not None:
+            conflicts.append("--ltx2_model_parallel")
+        if getattr(self, "_ltx2_remote_stage_client", None) is not None:
+            conflicts.append("--ltx2_remote_stage")
+        if getattr(self, "_ltx2_bounded_activation_offloader", None) is not None:
+            conflicts.append("--ltx2_bounded_activation_offload")
+        return conflicts
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """Partial gradient checkpointing (training/partial_checkpointing.py): the last ``skip`` blocks keep their
+        activations instead of recomputing them in the backward pass; 0 checkpoints every block.
+
+        LTX's own ``--blocks_to_checkpoint N`` is not this setting: it keeps every block checkpointed and picks the last
+        N blocks for the CPU offloads, and with ``--ltx2_partial_gradient_checkpointing`` the FIRST blocks keep their
+        activations (the last ones are freed first in the backward pass, so skipping those costs less peak memory). Both
+        use the blocks' checkpoint switch, so a block range other than -1 is refused here, as are the activation and
+        weight CPU offloads, block swap, model parallelism, remote stages and the bounded activation offload."""
+        total = len(self.transformer_blocks)
+        skip = validate_skip(skip, total, "LTX-2")
+        if skip:
+            conflicts = self._gradient_checkpointing_skip_conflicts()
+            if conflicts:
+                raise ValueError("--gradient_checkpointing_skip_blocks cannot be combined with " + "; ".join(conflicts))
+        self.gradient_checkpointing_skip_blocks = skip
+        for index, block in enumerate(self.transformer_blocks):
+            block = getattr(block, "_orig_mod", block)  # a compiled block
+            block.checkpoint_skipped = not block_is_checkpointed(index, total, skip)
 
     @fp8_placement_scoped_forward(prepared_only=True)
     def forward(

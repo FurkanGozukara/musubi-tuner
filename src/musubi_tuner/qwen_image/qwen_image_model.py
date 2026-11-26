@@ -33,6 +33,7 @@ from musubi_tuner.hunyuan_model.attention import attention as hunyuan_attention
 
 import logging
 
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.lora_utils import load_safetensors_with_lora_and_fp8
 from musubi_tuner.utils.model_utils import create_cpu_offloading_wrapper
 
@@ -1154,6 +1155,7 @@ class QwenImageTransformer2DModel(nn.Module):  # ModelMixin, ConfigMixin, PeftAd
         self.proj_out = nn.Linear(self.inner_dim, patch_size * patch_size * self.out_channels, bias=True)
 
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.zero_cond_t = zero_cond_t
         self.activation_cpu_offloading = False
 
@@ -1178,6 +1180,27 @@ class QwenImageTransformer2DModel(nn.Module):  # ModelMixin, ConfigMixin, PeftAd
         self.gradient_checkpointing = False
         self.activation_cpu_offloading = False
         print("QwenModel: Gradient checkpointing disabled.")
+
+    # partial gradient checkpointing (training/partial_checkpointing.py); Qwen-Image 2.1 inherits it
+    _partial_checkpointing_name = "Qwen-Image"
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: every transformer block (Qwen-Image and its
+        edit variants 60, Qwen-Image 2.1 32)."""
+        return len(self.transformer_blocks)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """The last ``skip`` blocks keep their activations instead of recomputing them in the backward pass; 0 checkpoints
+        every block."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(
+            skip, self.checkpointed_block_count, self._partial_checkpointing_name
+        )
+
+    def _block_is_checkpointed(self, index: int) -> bool:
+        return partial_checkpointing.block_is_checkpointed(
+            index, len(self.transformer_blocks), getattr(self, "gradient_checkpointing_skip_blocks", 0)
+        )
 
     def enable_block_swap(self, blocks_to_swap: int, config: BlockSwapConfig):
         self.blocks_to_swap = blocks_to_swap
@@ -1324,7 +1347,7 @@ class QwenImageTransformer2DModel(nn.Module):  # ModelMixin, ConfigMixin, PeftAd
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index_block)
 
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
+            if torch.is_grad_enabled() and self.gradient_checkpointing and self._block_is_checkpointed(index_block):
                 encoder_hidden_states, hidden_states = self._gradient_checkpointing_func(
                     block,
                     hidden_states,
@@ -1338,6 +1361,10 @@ class QwenImageTransformer2DModel(nn.Module):  # ModelMixin, ConfigMixin, PeftAd
                 )
 
             else:
+                if hidden_states.device != input_device:
+                    # partial checkpointing: the last checkpointed block returned its outputs on the CPU (activation offload)
+                    hidden_states = hidden_states.to(input_device)
+                    encoder_hidden_states = encoder_hidden_states.to(input_device)
                 encoder_hidden_states, hidden_states = block(
                     hidden_states=hidden_states,
                     encoder_hidden_states=encoder_hidden_states,

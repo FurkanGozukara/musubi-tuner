@@ -72,9 +72,11 @@ from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, mem_ef
 from musubi_tuner.ltx2_train_network import (
     LTX2NetworkTrainer,
     ltx2_setup_parser,
+    validate_ltx2_gradient_checkpointing_skip_blocks,
     validate_ltx2_low_ram_load,
     warn_if_h2d_only_ignored,
 )
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.ltx2_model_parallel import (
     add_ltx2_model_parallel_args,
     clip_grad_norm_model_parallel,
@@ -3282,6 +3284,7 @@ def main() -> None:
     args = parser.parse_args()
     args = read_config_from_file(args, parser)
     validate_weight_noise_args(args)
+    validate_ltx2_gradient_checkpointing_skip_blocks(args)
 
     trainer = LTX2NetworkTrainer()
 
@@ -4139,6 +4142,7 @@ def main() -> None:
                 args.gradient_checkpointing_cpu_offload,
                 blocks_to_checkpoint=blocks_to_ckpt,
             )
+        partial_checkpointing.apply(transformer, args)
 
     # Cache-only motion prior build path: do not initialize optimizer/scheduler state.
     if bool(getattr(args, "motion_prior_cache_only", False)):

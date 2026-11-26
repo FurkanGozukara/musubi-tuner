@@ -1,5 +1,6 @@
 """Prompt loading and sampling trigger helpers used during training."""
 
+import contextlib
 import json
 import logging
 import re
@@ -47,8 +48,8 @@ def line_to_prompt_dict(line: str) -> dict:
                 continue
 
             m = re.match(r"s (\d+)", parg, re.IGNORECASE)
-            if m:  # steps
-                prompt_dict["sample_steps"] = max(1, min(1000, int(m.group(1))))
+            if m:  # steps. 0 makes the prompt a reserved one (run control), see `is_reserved_prompt`
+                prompt_dict["sample_steps"] = max(0, min(1000, int(m.group(1))))
                 continue
 
             m = re.match(r"g ([\d\.]+)", parg, re.IGNORECASE)
@@ -206,7 +207,39 @@ def load_prompts(prompt_file: str) -> list[Dict]:
     return prompts
 
 
+# run control `sample` command (training/run_control.py): while set, the samplers of every trainer sample at any step.
+# The training is single-threaded around the sampling, so a module variable is enough.
+_FORCED_SAMPLING = False
+
+
+@contextlib.contextmanager
+def forced_sampling():
+    """In the context, `should_sample_images` is True whatever the step (a sample command from outside)."""
+    global _FORCED_SAMPLING
+    previous = _FORCED_SAMPLING
+    _FORCED_SAMPLING = True
+    try:
+        yield
+    finally:
+        _FORCED_SAMPLING = previous
+
+
+def is_reserved_prompt(prompt_dict: Dict) -> bool:
+    """A prompt with 0 steps (`--s 0`) is a reserved prompt (kohya-ss sd-scripts 0936383): the scheduled sampling skips
+    it, but it is encoded with the other prompts, so a run control `sample` command can use it by its index."""
+    return isinstance(prompt_dict, dict) and prompt_dict.get("sample_steps") == 0
+
+
+def scheduled_sample_parameters(sample_parameters):
+    """The sample parameters of the scheduled sampling: without the reserved prompts."""
+    if not isinstance(sample_parameters, list) or not any(is_reserved_prompt(p) for p in sample_parameters):
+        return sample_parameters
+    return [p for p in sample_parameters if not is_reserved_prompt(p)]
+
+
 def should_sample_images(args, steps, epoch=None):
+    if _FORCED_SAMPLING:
+        return True
     if steps == 0:
         if not args.sample_at_first:
             return False

@@ -652,6 +652,9 @@ class ReplicaTrainerMixin:
                 _enable_transformer_gradient_checkpointing(
                     transformer, args.gradient_checkpointing_cpu_offload, blocks_to_checkpoint=getattr(args, "blocks_to_checkpoint", -1)
                 )
+                from musubi_tuner.training import partial_checkpointing
+
+                partial_checkpointing.apply(transformer, args)
                 try:
                     network.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
                 except TypeError:

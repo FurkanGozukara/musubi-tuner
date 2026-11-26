@@ -7,7 +7,8 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
-from musubi_tuner.training.sampling_prompts import should_sample_images
+from musubi_tuner.training import run_control
+from musubi_tuner.training.sampling_prompts import scheduled_sample_parameters, should_sample_images
 
 TRAINING = Path(__file__).resolve().parents[1] / "src" / "musubi_tuner" / "training"
 
@@ -58,7 +59,12 @@ def _fork_wrapper(args, network, trainer):
         f"{body}\n"
         "    return sample_images_with_optional_ema\n"
     )
-    namespace = {"should_sample_images": should_sample_images}
+    namespace = {
+        "should_sample_images": should_sample_images,
+        "scheduled_sample_parameters": scheduled_sample_parameters,
+        "run_controller": run_control.RunController(None),  # --run_control off
+        "run_control_lib": run_control,
+    }
     exec(factory, namespace)
     return namespace["factory"](
         trainer, args, None, None, None, network, [], None, lambda: None, lambda: None, lambda _: None, lambda _: None

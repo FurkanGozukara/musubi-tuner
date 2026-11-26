@@ -27,6 +27,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.trainer_base import DenseResumeCursor
 from musubi_tuner.utils.safetensors_utils import MemoryEfficientSafeOpen, mem_eff_save_file
 
@@ -232,6 +233,7 @@ class DenseTrainerMixin:
         logger.info("%s dense training updates %.3fB parameters", self.dense_model_name, trainable / 1e9)
         if args.gradient_checkpointing:
             transformer.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(transformer, args)
         return DenseFinetuneModule(
             transformer,
             self.dense_state_dict_for_save,

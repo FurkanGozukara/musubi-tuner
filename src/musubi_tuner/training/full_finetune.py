@@ -22,6 +22,7 @@ from musubi_tuner.optimizers.factory import (
     should_patch_block_swap_gradients,
 )
 from musubi_tuner.training.accelerator_setup import clean_memory_on_device, prepare_accelerator
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.training.sampling_prompts import should_sample_images
 from musubi_tuner.utils import huggingface_utils, model_utils, sai_model_spec, train_utils
 from musubi_tuner.utils.safetensors_utils import mem_eff_save_file
@@ -713,6 +714,7 @@ class FullFineTuningTrainerMixin:
 
         if args.gradient_checkpointing:
             raw_model.enable_gradient_checkpointing(args.gradient_checkpointing_cpu_offload)
+            partial_checkpointing.apply(raw_model, args)
         if has_block_swap:
             swap_config = BlockSwapConfig.from_args(args, accelerator.device, supports_backward=True)
             raw_model.enable_block_swap(blocks_to_swap, swap_config)

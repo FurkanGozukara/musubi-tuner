@@ -64,6 +64,7 @@ except ImportError:
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig, Qwen3VLTextConfig, Qwen3VLVisionConfig
 
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
+from musubi_tuner.training import partial_checkpointing
 
 
 def auto_docstring(*args, **kwargs):
@@ -836,11 +837,49 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
         self.norm = Qwen3VLTextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3VLTextRotaryEmbedding(config=config)
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.blocks_to_swap = None
         self.offloader = None
 
         # Initialize weights and apply final processing
         self.post_init()
+
+    # partial gradient checkpointing (training/partial_checkpointing.py)
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: the decoder layers (36). The vision tower's
+        blocks (i2i references) run before them and stay checkpointed."""
+        return len(self.layers)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """The last ``skip`` decoder layers keep their activations instead of recomputing them in the backward pass; 0
+        checkpoints every layer. A skipped layer's own checkpointing flag (transformers 5 checkpoints per layer through
+        ``GradientCheckpointingLayer.__call__``) is turned off too, so it is not checkpointed one level down either."""
+        total = self.checkpointed_block_count
+        skip = partial_checkpointing.validate_skip(skip, total, "HiDream-O1")
+        self.gradient_checkpointing_skip_blocks = skip
+        for index, layer in enumerate(self.layers):
+            layer = getattr(layer, "_orig_mod", layer)  # a compiled layer
+            if not partial_checkpointing.block_is_checkpointed(index, total, skip):
+                layer.gradient_checkpointing = False
+            elif self.gradient_checkpointing:
+                layer.gradient_checkpointing = True
+
+    def layer_is_checkpointed(self, index: int) -> bool:
+        return partial_checkpointing.block_is_checkpointed(index, len(self.layers), self.gradient_checkpointing_skip_blocks)
+
+    def checkpoint_layer_now(self, index: int, layer: nn.Module) -> bool:
+        """Whether the decoder loop checkpoints layer ``index`` in this forward. A layer that partial checkpointing skips
+        gets its own flag turned off again if ``gradient_checkpointing_enable()`` ran after the skip was set (it sets
+        every layer's flag), so the layer is not checkpointed inside its ``__call__`` either."""
+        if not (self.gradient_checkpointing and torch.is_grad_enabled()):
+            return False
+        if self.layer_is_checkpointed(index):
+            return True
+        layer = getattr(layer, "_orig_mod", layer)
+        if layer.gradient_checkpointing:
+            layer.gradient_checkpointing = False
+        return False
 
     def enable_block_swap(self, blocks_to_swap: int, config: BlockSwapConfig):
         self.blocks_to_swap = blocks_to_swap
@@ -950,7 +989,7 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(layer_idx)
 
-            if self.gradient_checkpointing and torch.is_grad_enabled():
+            if self.checkpoint_layer_now(layer_idx, decoder_layer):
                 # Use HuggingFace's _gradient_checkpointing_func which already has
                 # use_reentrant=False baked in from gradient_checkpointing_enable().
                 layer_outputs = self._gradient_checkpointing_func(
@@ -1464,7 +1503,7 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
             if text_model.blocks_to_swap:
                 text_model.offloader.wait_for_block(layer_idx)
 
-            if use_gc:
+            if use_gc and text_model.checkpoint_layer_now(layer_idx, decoder_layer):
                 hidden_states = torch.utils.checkpoint.checkpoint(
                     _flash_layer_forward,
                     hidden_states,
@@ -1972,6 +2011,14 @@ class Qwen3VLForConditionalGeneration(Qwen3VLPreTrainedModel, GenerationMixin):
 
     def enable_block_swap(self, blocks_to_swap: int, config: BlockSwapConfig):
         self.language_model.enable_block_swap(blocks_to_swap, config)
+
+    # partial gradient checkpointing (training/partial_checkpointing.py): the decoder layers
+    @property
+    def checkpointed_block_count(self) -> int:
+        return self.language_model.checkpointed_block_count
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        self.language_model.set_gradient_checkpointing_skip_blocks(skip)
 
     def switch_block_swap_for_inference(self):
         self.language_model.switch_block_swap_for_inference()

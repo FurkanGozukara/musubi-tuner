@@ -31,6 +31,7 @@ from accelerate import init_empty_weights
 from musubi_tuner.modules.attention import AttentionParams, attention
 from musubi_tuner.modules.custom_offloading_utils import BlockSwapConfig, create_offloader
 from musubi_tuner.modules.fp8_optimization_utils import apply_fp8_monkey_patch
+from musubi_tuner.training import partial_checkpointing
 from musubi_tuner.utils.lora_utils import load_safetensors_with_lora_and_fp8
 from musubi_tuner.utils.safetensors_utils import WeightTransformHooks
 
@@ -444,6 +445,7 @@ class ZImageTransformer2DModel(nn.Module):
         self.rope_embedder = RopeEmbedder(theta=rope_theta, axes_dims=axes_dims, axes_lens=axes_lens)
 
         self.gradient_checkpointing = False
+        self.gradient_checkpointing_skip_blocks = 0
         self.activation_cpu_offloading = False
         self.blocks_to_swap = None
 
@@ -462,10 +464,44 @@ class ZImageTransformer2DModel(nn.Module):
         self.gradient_checkpointing = True
         self.activation_cpu_offloading = cpu_offload
 
-        for block in self.noise_refiner + self.context_refiner + self.layers:
-            block.enable_gradient_checkpointing(activation_cpu_offloading=cpu_offload)
+        self._apply_block_checkpointing()
 
         print(f"Z-Image: Gradient checkpointing enabled. CPU offload: {cpu_offload}")
+
+    # partial gradient checkpointing (training/partial_checkpointing.py)
+    def _checkpointed_blocks(self) -> list:
+        # forward order: the noise refiner, the context refiner, then the main layers
+        return list(self.noise_refiner) + list(self.context_refiner) + list(self.layers)
+
+    @property
+    def checkpointed_block_count(self) -> int:
+        """The blocks gradient checkpointing recomputes, in forward order: the noise refiner's 2, the context refiner's 2
+        and the 30 main layers (34)."""
+        return len(self.noise_refiner) + len(self.context_refiner) + len(self.layers)
+
+    def set_gradient_checkpointing_skip_blocks(self, skip: int) -> None:
+        """The last ``skip`` blocks the forward runs keep their activations instead of recomputing them in the backward
+        pass; 0 checkpoints every block. 1 to 30 skip main layers only, 31 to 34 the context and then the noise refiner's
+        blocks too. A skipped block also leaves its attention and feed-forward unchecked."""
+        self.gradient_checkpointing_skip_blocks = partial_checkpointing.validate_skip(
+            skip, self.checkpointed_block_count, "Z-Image"
+        )
+        if self.gradient_checkpointing:
+            self._apply_block_checkpointing()
+
+    def _block_skips_checkpointing(self, index: int) -> bool:
+        """Block ``index`` (forward order) runs without checkpointing although gradient checkpointing is on."""
+        return self.gradient_checkpointing and not partial_checkpointing.block_is_checkpointed(
+            index, self.checkpointed_block_count, self.gradient_checkpointing_skip_blocks
+        )
+
+    def _apply_block_checkpointing(self):
+        blocks = self._checkpointed_blocks()
+        for index, block in enumerate(blocks):
+            if partial_checkpointing.block_is_checkpointed(index, len(blocks), self.gradient_checkpointing_skip_blocks):
+                block.enable_gradient_checkpointing(activation_cpu_offloading=self.activation_cpu_offloading)
+            else:
+                block.disable_gradient_checkpointing()
 
     def disable_gradient_checkpointing(self):
         self.gradient_checkpointing = False
@@ -665,7 +701,9 @@ class ZImageTransformer2DModel(nn.Module):
 
         # Apply noise refiner
         noise_refiner_attn_params = AttentionParams.create_attention_params_from_mask(self.attn_mode, self.split_attn, 0, None)
-        for layer in self.noise_refiner:
+        for index, layer in enumerate(self.noise_refiner):
+            if x.device != device and self._block_skips_checkpointing(index):
+                x = x.to(device)  # partial checkpointing: the last checkpointed block returned its output on the CPU
             x = layer(x, x_freqs_cis, adaln_input, attn_params=noise_refiner_attn_params)
 
         # Embed caption features
@@ -687,8 +725,14 @@ class ZImageTransformer2DModel(nn.Module):
         context_refiner_attn_params = AttentionParams.create_attention_params_from_mask(
             self.attn_mode, self.split_attn, 0, cap_mask
         )
-        for layer in self.context_refiner:
+        for index, layer in enumerate(self.context_refiner, start=len(self.noise_refiner)):
+            if cap_feats.device != device and self._block_skips_checkpointing(index):
+                cap_feats = cap_feats.to(device)  # partial checkpointing after an activation-offloaded block
             cap_feats = layer(cap_feats, cap_freqs_cis, attn_params=context_refiner_attn_params)
+
+        if x.device != cap_feats.device:
+            # partial checkpointing with activation offload: one refiner ended on the CPU, the other on the GPU
+            x, cap_feats = x.to(device), cap_feats.to(device)
 
         # Concatenate x and cap_feats for unified processing
         # Order: [x tokens, caption tokens]
@@ -699,10 +743,13 @@ class ZImageTransformer2DModel(nn.Module):
 
         # Apply main transformer layers
         attn_params = AttentionParams.create_attention_params_from_mask(self.attn_mode, self.split_attn, x_seq_len, cap_mask)
+        refiner_blocks = len(self.noise_refiner) + len(self.context_refiner)
         for index, layer in enumerate(self.layers):
             if self.blocks_to_swap:
                 self.offloader.wait_for_block(index)
 
+            if unified.device != device and self._block_skips_checkpointing(refiner_blocks + index):
+                unified = unified.to(device)  # partial checkpointing after an activation-offloaded block
             unified = layer(unified, unified_freqs_cis, adaln_input, attn_params=attn_params)
 
             if self.blocks_to_swap:
@@ -815,7 +862,9 @@ def load_zimage_model(
         # convert to separate Q, K, V weights/biases
         if "attention.qkv.weight" in key:
             new_keys = [key.replace("qkv", module) for module in ["to_q", "to_k", "to_v"]]
-            return new_keys, list(torch.chunk(value, 3, dim=0)) if value is not None else None
+            # own tensors, not three views of one: views share a version counter, so the fused backward pass's in-place
+            # update of one failed the backward of the others in a block that partial checkpointing leaves unchecked
+            return new_keys, [part.clone() for part in torch.chunk(value, 3, dim=0)] if value is not None else None
 
         return None, None
 
